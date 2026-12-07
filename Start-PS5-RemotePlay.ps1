@@ -1,11 +1,32 @@
 param(
     [int]$Port = 5196,
-    [string]$GitHubPagesUrl = "https://nv24170.github.io/remote-play-larp/"
+    [string]$GitHubPagesUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RootDir
+
+# Auto-detect the user's GitHub Pages URL from tools\github-pages-url.txt or git remote origin
+if ([string]::IsNullOrWhiteSpace($GitHubPagesUrl)) {
+    $SavedPagesFile = Join-Path $RootDir "tools\github-pages-url.txt"
+    if (Test-Path $SavedPagesFile) {
+        $GitHubPagesUrl = (Get-Content $SavedPagesFile -Raw -ErrorAction SilentlyContinue).Trim()
+    }
+}
+if ([string]::IsNullOrWhiteSpace($GitHubPagesUrl)) {
+    try {
+        $originUrl = (git -C $RootDir remote get-url origin 2>$null).Trim()
+        if ($originUrl -match "github\.com[:/]([^/]+)/([^/.]+?)(?:\.git)?$") {
+            $ghUser = $Matches[1].ToLowerInvariant()
+            $ghRepo = $Matches[2]
+            $GitHubPagesUrl = "https://$ghUser.github.io/$ghRepo/"
+        }
+    } catch {}
+}
+if ([string]::IsNullOrWhiteSpace($GitHubPagesUrl)) {
+    $GitHubPagesUrl = "https://YOUR-USERNAME.github.io/remote-play-larp/"
+}
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "   PS5 Remote Play - Windows PC Bridge & HTTPS Tunnel" -ForegroundColor Cyan
