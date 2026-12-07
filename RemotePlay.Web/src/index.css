@@ -1,0 +1,134 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 222.2 84% 4.9%;
+    --card: 0 0% 100%;
+    --card-foreground: 222.2 84% 4.9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 222.2 84% 4.9%;
+    --primary: 221.2 83.2% 53.3%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 210 40% 96.1%;
+    --secondary-foreground: 222.2 47.4% 11.2%;
+    --muted: 210 40% 96.1%;
+    --muted-foreground: 215.4 16.3% 46.9%;
+    --accent: 210 40% 96.1%;
+    --accent-foreground: 222.2 47.4% 11.2%;
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 214.3 31.8% 91.4%;
+    --input: 214.3 31.8% 91.4%;
+    --ring: 221.2 83.2% 53.3%;
+    --radius: 0.5rem;
+  }
+
+  .dark {
+    --background: 222.2 84% 4.9%;
+    --foreground: 210 40% 98%;
+    --card: 222.2 84% 4.9%;
+    --card-foreground: 210 40% 98%;
+    --popover: 222.2 84% 4.9%;
+    --popover-foreground: 210 40% 98%;
+    --primary: 217.2 91.2% 59.8%;
+    --primary-foreground: 222.2 47.4% 11.2%;
+    --secondary: 217.2 32.6% 17.5%;
+    --secondary-foreground: 210 40% 98%;
+    --muted: 217.2 32.6% 17.5%;
+    --muted-foreground: 215 20.2% 65.1%;
+    --accent: 217.2 32.6% 17.5%;
+    --accent-foreground: 210 40% 98%;
+    --destructive: 0 62.8% 30.6%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 217.2 32.6% 17.5%;
+    --input: 217.2 32.6% 17.5%;
+    --ring: 224.3 76.3% 94.9%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+@layer utilities {
+  /* 手柄按钮闪烁动画 - 黑色与蓝色渐变（亮色模式） */
+  @keyframes gamepad-blink-light {
+    0%, 100% {
+      color: rgb(0 0 0); /* black */
+    }
+    50% {
+      color: rgb(37 99 235); /* blue-600 */
+    }
+  }
+  
+  /* 手柄按钮闪烁动画 - 蓝色与白色渐变（暗色模式） */
+  @keyframes gamepad-blink-dark {
+    0%, 100% {
+      color: rgb(96 165 250); /* blue-400 */
+    }
+    50% {
+      color: rgb(255 255 255); /* white */
+    }
+  }
+  
+  .animate-gamepad-blink {
+    animation: gamepad-blink-light 3s ease-in-out infinite;
+  }
+  
+  .dark .animate-gamepad-blink {
+    animation: gamepad-blink-dark 3s ease-in-out infinite;
+  }
+
+  /* 移动端优化样式 */
+  @media (max-width: 768px) {
+    /* 防止移动端双击缩放 */
+    * {
+      touch-action: manipulation;
+    }
+    
+    /* 优化按钮点击区域 */
+    button, a, [role="button"] {
+      min-height: 44px;
+      min-width: 44px;
+    }
+    
+    /* 防止文本选择（在游戏控制区域） */
+    .no-select {
+      -webkit-user-select: none;
+      -moz-user-select: none;
+      -ms-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
+    
+    /* 优化滚动性能 */
+    .smooth-scroll {
+      -webkit-overflow-scrolling: touch;
+      overflow-scrolling: touch;
+    }
+  }
+
+  /* 移动端全屏优化 */
+  @supports (-webkit-touch-callout: none) {
+    /* iOS Safari 特定样式 */
+    .fullscreen-container {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      width: 100vw;
+      height: 100vh;
+      height: -webkit-fill-available;
+    }
+  }
+}
+

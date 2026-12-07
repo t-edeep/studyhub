@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: remote-play-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./RemotePlay/Dockerfile
+    dockerContext: ./RemotePlay
+    healthCheckPath: /health
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: ASPNETCORE_URLS
+        value: http://0.0.0.0:10000
+      - key: PORT
+        value: 10000
+      - key: JWT__Secret
+        generateValue: true
+      - key: JWT__Issuer
+        value: RemotePlay
+      - key: JWT__Audience
+        value: RemotePlayClient
+      - key: CORS__AllowedOrigins__0
+        sync: false
+      - key: CORS__AllowAllOrigins
+        value: false
+      - key: ConnectionStrings__DB
+        sync: false
