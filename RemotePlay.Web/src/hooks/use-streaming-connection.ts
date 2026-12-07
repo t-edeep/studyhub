@@ -1014,7 +1014,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       const shouldHeartbeat = now - lastSent.timestamp >= MAX_HEARTBEAT_INTERVAL_MS
       // 虚拟摇杆激活时，应该持续发送，即使值变化很小（模拟真实摇杆的行为）
       const shouldSendSticks = hasVirtualJoystickActive || stickDiff > AXIS_DEADZONE || shouldHeartbeat
-      const shouldSendTriggers = triggerDiff > TRIGGER_DEADZONE || shouldHeartbeat
+      const shouldSendTriggers = triggerDiff > TRIGGER_DEADZONE
 
       if (shouldSendSticks) {
         controllerService.sendSticks(normalized.leftX, normalized.leftY, normalized.rightX, normalized.rightY).catch((error) => {
@@ -1105,7 +1105,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           // 使用与发送逻辑相同的心跳间隔（MAX_HEARTBEAT_INTERVAL_MS）
           const shouldHeartbeat = now - lastSent.timestamp >= MAX_HEARTBEAT_INTERVAL_MS
           const shouldSendSticks = stickDiff > AXIS_DEADZONE || shouldHeartbeat
-          const shouldSendTriggers = triggerDiff > TRIGGER_DEADZONE || shouldHeartbeat
+          const shouldSendTriggers = triggerDiff > TRIGGER_DEADZONE
 
           if (shouldSendSticks) {
             controllerService.sendSticks(normalized.leftX, normalized.leftY, normalized.rightX, normalized.rightY).catch((error) => {
@@ -1442,6 +1442,15 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           readyState: channel.readyState,
         })
         
+        // ✅ 如果是 controller DataChannel，绑定为局域网超低延迟输入直连通道
+        if (channel.label === 'controller') {
+          controllerService.attachDataChannel(channel)
+          channel.onclose = () => {
+            controllerService.attachDataChannel(null)
+          }
+          return
+        }
+
         // ✅ 如果是 keepalive DataChannel，实现 ping/pong 机制
         if (channel.label === 'keepalive') {
           channel.onopen = () => {
@@ -1948,6 +1957,37 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         }
       }
 
+      let disconnectedGraceTimer: number | null = null
+      const clearDisconnectedGraceTimer = () => {
+        if (disconnectedGraceTimer !== null) {
+          window.clearTimeout(disconnectedGraceTimer)
+          disconnectedGraceTimer = null
+        }
+      }
+
+      const markTerminalDisconnect = (state: RTCPeerConnectionState, iceState: RTCIceConnectionState) => {
+        clearDisconnectedGraceTimer()
+        let disconnectReason = ''
+        if (iceState === 'failed') {
+          disconnectReason = t('streaming.connection.errors.iceFailed', 'ICE 连接失败，可能是网络不可达或 TURN 服务器问题')
+        } else if (iceState === 'disconnected') {
+          disconnectReason = t('streaming.connection.errors.iceDisconnected', 'ICE 连接断开，可能是网络波动或 NAT 映射过期')
+        } else if (state === 'failed') {
+          disconnectReason = t('streaming.connection.errors.webrtcFailed', 'WebRTC 连接失败')
+        } else if (state === 'closed') {
+          disconnectReason = t('streaming.connection.errors.connectionClosed', '连接已关闭')
+        }
+
+        if (isConnectedRef.current && disconnectReason && onConnectionError && !hasTriggeredErrorCallbackRef.current) {
+          hasTriggeredErrorCallbackRef.current = true
+          onConnectionError(disconnectReason)
+        }
+
+        setIsConnected(false)
+        isConnectedRef.current = false
+        setIsConnecting(false)
+      }
+
       peerConnection.onconnectionstatechange = () => {
         const state = peerConnection.connectionState
         const iceState = peerConnection.iceConnectionState
@@ -1975,6 +2015,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         setConnectionState(localizedState)
         
         if (state === 'connected') {
+          clearDisconnectedGraceTimer()
           console.log('✅ WebRTC 连接已建立', {
             iceConnectionState: iceState,
             signalingState: signalingState,
@@ -2053,40 +2094,28 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
               }
             }
           }
-        } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
-          console.warn('⚠️ WebRTC 连接断开或失败:', {
+        } else if (state === 'failed' || state === 'closed') {
+          console.warn('⚠️ WebRTC 连接终止:', {
             connectionState: state,
             iceConnectionState: iceState,
             signalingState: signalingState,
             iceGatheringState: iceGatheringState,
             timestamp: new Date().toISOString(),
           })
-          
-          // 分析断开原因
-          let disconnectReason = ''
-          if (iceState === 'failed') {
-            disconnectReason = t('streaming.connection.errors.iceFailed', 'ICE 连接失败，可能是网络不可达或 TURN 服务器问题')
-            console.error('❌ 断开原因：ICE 连接失败，可能是网络不可达或 TURN 服务器问题')
-          } else if (iceState === 'disconnected') {
-            disconnectReason = t('streaming.connection.errors.iceDisconnected', 'ICE 连接断开，可能是网络波动或 NAT 映射过期')
-            console.warn('⚠️ 断开原因：ICE 连接断开，可能是网络波动或 NAT 映射过期')
-          } else if (state === 'failed') {
-            disconnectReason = t('streaming.connection.errors.webrtcFailed', 'WebRTC 连接失败')
-            console.error('❌ 断开原因：WebRTC 连接失败')
-          } else if (state === 'closed') {
-            disconnectReason = t('streaming.connection.errors.connectionClosed', '连接已关闭')
-            console.warn('⚠️ 断开原因：连接已关闭')
-          }
-          
-          // 如果之前已连接，现在断开，则触发错误回调（只触发一次）
-          if (isConnectedRef.current && disconnectReason && onConnectionError && !hasTriggeredErrorCallbackRef.current) {
-            hasTriggeredErrorCallbackRef.current = true
-            onConnectionError(disconnectReason)
-          }
-          
-          setIsConnected(false)
-          isConnectedRef.current = false
-          setIsConnecting(false)
+          markTerminalDisconnect(state, iceState)
+        } else if (state === 'disconnected') {
+          // Transient WebRTC state: keep UI & virtual controller mounted while allowing 12s for ICE self-healing / ICE restart
+          console.warn('⚠️ WebRTC 短暂断开 (disconnected)，保留手柄界面并等待 12 秒自动恢复...')
+          controllerService.releaseAllInputs()
+          clearDisconnectedGraceTimer()
+          disconnectedGraceTimer = window.setTimeout(() => {
+            if (peerConnectionRef.current === peerConnection) {
+              const curState = peerConnection.connectionState
+              if (curState === 'disconnected' || curState === 'failed' || curState === 'closed') {
+                markTerminalDisconnect(curState, peerConnection.iceConnectionState)
+              }
+            }
+          }, 12000)
         }
       }
 

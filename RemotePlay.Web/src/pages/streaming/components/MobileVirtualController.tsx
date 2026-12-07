@@ -30,6 +30,7 @@ import {
 interface MobileVirtualControllerProps {
   sessionId: string | null
   isVisible: boolean
+  forceShowTouchControls?: boolean
   onBack?: () => void
   isStatsEnabled?: boolean
   onStatsToggle?: (enabled: boolean) => void
@@ -274,109 +275,172 @@ interface VirtualButtonProps {
   config: ButtonConfig
   isActive: boolean
   onClick: (buttonName: string, action: 'press' | 'release' | 'tap') => void
+  onAnalogTrigger?: (trigger: 'L2' | 'R2', value: number) => void
 }
 
-const LONG_PRESS_DELAY_MS = 200 // 长按检测延迟（毫秒）
-
-function VirtualButton({ config, isActive, onClick }: VirtualButtonProps) {
+function VirtualButton({ config, isActive, onClick, onAnalogTrigger }: VirtualButtonProps) {
   const isBottomButton = config.name === 'PS' || config.name === 'SHARE' || config.name === 'OPTIONS'
+  const isAnalogTrigger = config.name === 'L2' || config.name === 'R2'
   const IconComponent = typeof config.icon === 'string' ? null : config.icon
-  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const isLongPressingRef = useRef(false)
-  const touchStartTimeRef = useRef(0)
+  const activeTouchesRef = useRef<Map<number, number>>(new Map())
+  const activePointerIdRef = useRef<number | null>(null)
+  const isPressedRef = useRef(false)
+  const [localPressed, setLocalPressed] = useState(false)
+  const [analogLevel, setAnalogLevel] = useState(0)
   const buttonRef = useRef<HTMLButtonElement>(null)
-  
-  // 使用原生事件监听器以避免 passive 事件监听器问题
+  const onClickRef = useRef(onClick)
+  const onAnalogTriggerRef = useRef(onAnalogTrigger)
+  onClickRef.current = onClick
+  onAnalogTriggerRef.current = onAnalogTrigger
+
   useEffect(() => {
     const button = buttonRef.current
     if (!button) return
 
+    const engagePress = () => {
+      if (isPressedRef.current) return
+      isPressedRef.current = true
+      setLocalPressed(true)
+      if (isAnalogTrigger && onAnalogTriggerRef.current) {
+        setAnalogLevel(1)
+        onAnalogTriggerRef.current(config.name as 'L2' | 'R2', 1)
+      } else {
+        onClickRef.current(config.name, 'press')
+      }
+    }
+
+    const releasePress = () => {
+      if (!isPressedRef.current) return
+      isPressedRef.current = false
+      activeTouchesRef.current.clear()
+      activePointerIdRef.current = null
+      setLocalPressed(false)
+      setAnalogLevel(0)
+      if (isAnalogTrigger && onAnalogTriggerRef.current) {
+        onAnalogTriggerRef.current(config.name as 'L2' | 'R2', 0)
+      } else {
+        onClickRef.current(config.name, 'release')
+      }
+    }
+
     const handleTouchStart = (e: TouchEvent) => {
       e.preventDefault()
       e.stopPropagation()
-      
-      touchStartTimeRef.current = Date.now()
-      isLongPressingRef.current = false
-      
-      // 清除可能存在的定时器
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current)
-        longPressTimerRef.current = null
+
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i]
+        activeTouchesRef.current.set(t.identifier, t.clientY)
       }
-      
-      // 设置长按检测定时器
-      longPressTimerRef.current = setTimeout(() => {
-        isLongPressingRef.current = true
-        onClick(config.name, 'press')
-      }, LONG_PRESS_DELAY_MS)
+      engagePress()
     }
-    
-    const handleTouchEnd = (e: TouchEvent) => {
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (!isPressedRef.current || !isAnalogTrigger || !onAnalogTriggerRef.current) return
       e.preventDefault()
       e.stopPropagation()
-      
-      // 清除长按定时器
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current)
-        longPressTimerRef.current = null
-      }
-      
-      // 如果已经触发了长按，发送释放事件
-      if (isLongPressingRef.current) {
-        onClick(config.name, 'release')
-        isLongPressingRef.current = false
-      } else {
-        // 短按，发送点击事件
-        const pressDuration = Date.now() - touchStartTimeRef.current
-        if (pressDuration < LONG_PRESS_DELAY_MS) {
-          onClick(config.name, 'tap')
+
+      for (let i = 0; i < e.touches.length; i++) {
+        const t = e.touches[i]
+        const startY = activeTouchesRef.current.get(t.identifier)
+        if (startY !== undefined) {
+          const dy = t.clientY - startY
+          // Holding steady applies 100%; sliding finger upward feathers analog throttle/brake down to 10%
+          const nextValue = Math.abs(dy) <= 8 ? 1 : Math.max(0.1, Math.min(1, 1 + (dy + 8) / 70))
+          setAnalogLevel(nextValue)
+          onAnalogTriggerRef.current(config.name as 'L2' | 'R2', Number(nextValue.toFixed(3)))
+          break
         }
       }
     }
-    
-    const handleTouchCancel = (e: TouchEvent) => {
+
+    const reconcileTouches = (e: TouchEvent) => {
+      if (activeTouchesRef.current.size === 0 && !isPressedRef.current) return
+
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        activeTouchesRef.current.delete(e.changedTouches[i].identifier)
+      }
+      // Reconcile against live e.touches so Safari gesture cancellation can never orphan a touch ID
+      const remainingIds = new Set<number>()
+      for (let i = 0; i < e.touches.length; i++) {
+        remainingIds.add(e.touches[i].identifier)
+      }
+      Array.from(activeTouchesRef.current.keys()).forEach((id) => {
+        if (!remainingIds.has(id)) {
+          activeTouchesRef.current.delete(id)
+        }
+      })
+
+      if (activeTouchesRef.current.size === 0 && activePointerIdRef.current === null) {
+        releasePress()
+      }
+    }
+
+    const handleTouchEnd = (e: TouchEvent) => {
       e.preventDefault()
       e.stopPropagation()
-      
-      // 清除长按定时器
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current)
-        longPressTimerRef.current = null
-      }
-      
-      // 如果正在长按，发送释放事件
-      if (isLongPressingRef.current) {
-        onClick(config.name, 'release')
-        isLongPressingRef.current = false
+      reconcileTouches(e)
+    }
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return
+      e.preventDefault()
+      e.stopPropagation()
+      activePointerIdRef.current = e.pointerId
+      try {
+        button.setPointerCapture(e.pointerId)
+      } catch {}
+      engagePress()
+    }
+
+    const handlePointerUpOrCancel = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return
+      if (activePointerIdRef.current === e.pointerId || isPressedRef.current) {
+        activePointerIdRef.current = null
+        if (activeTouchesRef.current.size === 0) {
+          releasePress()
+        }
       }
     }
-    
-    // 使用 { passive: false } 确保 preventDefault 可以工作
+
     button.addEventListener('touchstart', handleTouchStart, { passive: false })
+    button.addEventListener('touchmove', handleTouchMove, { passive: false })
     button.addEventListener('touchend', handleTouchEnd, { passive: false })
-    button.addEventListener('touchcancel', handleTouchCancel, { passive: false })
-    
+    button.addEventListener('touchcancel', handleTouchEnd, { passive: false })
+    button.addEventListener('pointerdown', handlePointerDown)
+    button.addEventListener('pointerup', handlePointerUpOrCancel)
+    button.addEventListener('pointercancel', handlePointerUpOrCancel)
+    button.addEventListener('lostpointercapture', handlePointerUpOrCancel)
+    window.addEventListener('touchend', reconcileTouches, { passive: true })
+    window.addEventListener('touchcancel', reconcileTouches, { passive: true })
+
     return () => {
       button.removeEventListener('touchstart', handleTouchStart)
+      button.removeEventListener('touchmove', handleTouchMove)
       button.removeEventListener('touchend', handleTouchEnd)
-      button.removeEventListener('touchcancel', handleTouchCancel)
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current)
-      }
+      button.removeEventListener('touchcancel', handleTouchEnd)
+      button.removeEventListener('pointerdown', handlePointerDown)
+      button.removeEventListener('pointerup', handlePointerUpOrCancel)
+      button.removeEventListener('pointercancel', handlePointerUpOrCancel)
+      button.removeEventListener('lostpointercapture', handlePointerUpOrCancel)
+      window.removeEventListener('touchend', reconcileTouches)
+      window.removeEventListener('touchcancel', reconcileTouches)
+      releasePress()
     }
-  }, [config.name, onClick])
-  
+  }, [config.name, isAnalogTrigger])
+
   const handleContextMenu = useCallback((e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
   }, [])
-  
+
+  const highlighted = localPressed || isActive
+
   return (
     <button
       ref={buttonRef}
-      className={`flex items-center justify-center active:scale-95 transition-all ${
-        isBottomButton ? 'relative' : 'absolute'
-      }`}
+      className={`flex items-center justify-center transition-transform duration-75 ${
+        localPressed ? 'scale-90' : ''
+      } ${isBottomButton ? 'relative' : 'absolute'}`}
       style={{
         touchAction: 'none',
         WebkitUserSelect: 'none',
@@ -387,9 +451,9 @@ function VirtualButton({ config, isActive, onClick }: VirtualButtonProps) {
     >
       {IconComponent ? (
         <IconComponent
-          className="w-full h-full transition-all duration-200"
+          className="w-full h-full transition-all duration-75"
           style={{
-            filter: isActive ? BUTTON_FEEDBACK.filter : 'none',
+            filter: highlighted ? BUTTON_FEEDBACK.filter : 'none',
             WebkitFontSmoothing: 'antialiased',
             MozOsxFontSmoothing: 'grayscale',
             textRendering: 'optimizeLegibility',
@@ -403,15 +467,26 @@ function VirtualButton({ config, isActive, onClick }: VirtualButtonProps) {
         <img
           src={config.icon as string}
           alt={config.alt}
-          className="w-full h-full transition-all duration-200"
+          className="w-full h-full transition-all duration-75"
           style={{
-            filter: isActive ? BUTTON_FEEDBACK.filter : 'none',
+            filter: highlighted ? BUTTON_FEEDBACK.filter : 'none',
             imageRendering: 'auto',
             WebkitFontSmoothing: 'antialiased',
             MozOsxFontSmoothing: 'grayscale',
           }}
           draggable={false}
         />
+      )}
+      {isAnalogTrigger && localPressed && (
+        <span
+          className="pointer-events-none absolute -bottom-1 left-2 right-2 h-1.5 overflow-hidden rounded-full bg-white/25"
+          aria-hidden="true"
+        >
+          <span
+            className="block h-full bg-sky-400 transition-none"
+            style={{ width: `${Math.round(analogLevel * 100)}%` }}
+          />
+        </span>
       )}
     </button>
   )
@@ -471,6 +546,7 @@ function VirtualJoystick({ isActive, position, radius, maxDistance: _maxDistance
 export function MobileVirtualController({
   sessionId,
   isVisible,
+  forceShowTouchControls = false,
   onBack,
   isStatsEnabled = false,
   onStatsToggle,
@@ -647,25 +723,22 @@ export function MobileVirtualController({
         
         for (let i = 0; i < gamepads.length; i++) {
           const gamepad = gamepads[i]
-          if (gamepad) {
+          // Only treat real standard gamepads (>= 12 buttons) as physical controllers, ignoring phantom HID entries
+          if (gamepad && gamepad.connected && gamepad.buttons && gamepad.buttons.length >= 12) {
             hasGamepad = true
             
-            // 检查是否有按钮被按下
-            if (gamepad.buttons) {
-              for (let j = 0; j < gamepad.buttons.length; j++) {
-                const button = gamepad.buttons[j]
-                if (button && button.pressed) {
-                  hasButtonInput = true
-                  break
-                }
+            for (let j = 0; j < gamepad.buttons.length; j++) {
+              const button = gamepad.buttons[j]
+              if (button && button.pressed) {
+                hasButtonInput = true
+                break
               }
             }
             
-            // 检查摇杆是否有输入（排除死区）
             if (gamepad.axes) {
               for (let j = 0; j < gamepad.axes.length; j++) {
                 const axis = gamepad.axes[j]
-                if (axis && Math.abs(axis) > 0.1) {
+                if (axis && Math.abs(axis) > 0.2) {
                   hasButtonInput = true
                   break
                 }
@@ -680,8 +753,9 @@ export function MobileVirtualController({
         
         setHasPhysicalGamepad(hasGamepad)
         
-        // 如果检测到按键输入，隐藏虚拟控制器
-        if (hasButtonInput && hasGamepad) {
+        // Only auto-hide if user actually pressed a real physical gamepad AND hasn't pinned Touch Pad ON
+        if (hasButtonInput && hasGamepad && !forceShowTouchControls) {
+          controllerService.releaseAllInputs()
           setShowVirtualController(false)
         }
       } catch (error) {
@@ -692,37 +766,32 @@ export function MobileVirtualController({
     // 初始检查
     checkGamepads()
 
-    // 监听手柄连接/断开事件
     const handleGamepadConnected = () => {
-      setHasPhysicalGamepad(true)
-      setShowVirtualController(false)
+      checkGamepads()
     }
 
     const handleGamepadDisconnected = () => {
       checkGamepads()
-      // 断开时保持当前显示状态，不强制显示
+      setShowVirtualController(true)
     }
 
     window.addEventListener('gamepadconnected', handleGamepadConnected)
     window.addEventListener('gamepaddisconnected', handleGamepadDisconnected)
 
-    // 定期检查（因为某些浏览器可能不会触发事件）
-    // 更频繁地检查按键输入（每100ms），以便及时响应
-    const checkInterval = setInterval(checkGamepads, 100)
+    const checkInterval = setInterval(checkGamepads, 200)
 
     return () => {
       window.removeEventListener('gamepadconnected', handleGamepadConnected)
       window.removeEventListener('gamepaddisconnected', handleGamepadDisconnected)
       clearInterval(checkInterval)
     }
-  }, [isVisible])
+  }, [isVisible, forceShowTouchControls])
 
-  // 当检测到真实手柄时，自动隐藏虚拟控制器
   useEffect(() => {
-    if (hasPhysicalGamepad) {
-      setShowVirtualController(false)
+    if (forceShowTouchControls) {
+      setShowVirtualController(true)
     }
-  }, [hasPhysicalGamepad])
+  }, [forceShowTouchControls])
 
   const performStickUpdate = useCallback(
     (stickType: 'left' | 'right', touch: Touch, initialX: number, initialY: number) => {
@@ -948,38 +1017,41 @@ export function MobileVirtualController({
 
   const activeButtonTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   
+  const handleAnalogTrigger = useCallback(
+    (trigger: 'L2' | 'R2', value: number) => {
+      if (!sessionId) return
+      if (value >= 0.99 || value === 0) {
+        vibrate(value > 0 ? VIBRATION_PATTERNS.press : VIBRATION_PATTERNS.release)
+      }
+      controllerService.setAnalogTrigger(trigger, value)
+    },
+    [sessionId]
+  )
+
   const handleButtonClick = useCallback(
-    async (buttonName: string, action: 'press' | 'release' | 'tap' = 'tap') => {
+    (buttonName: string, action: 'press' | 'release' | 'tap' = 'tap') => {
       if (!sessionId) return
 
-      // 清除之前的定时器
       if (activeButtonTimeoutRef.current) {
         clearTimeout(activeButtonTimeoutRef.current)
         activeButtonTimeoutRef.current = null
       }
 
-      // 触发震动反馈
       vibrate(VIBRATION_PATTERNS[action])
 
-      // 对于 press 和 tap，显示按钮反馈
       if (action === 'press') {
-        // 长按：保持激活状态直到释放
         setActiveButton(buttonName)
       } else if (action === 'tap') {
-        // 短按：短暂显示反馈
         setActiveButton(buttonName)
         activeButtonTimeoutRef.current = setTimeout(() => {
           setActiveButton(null)
         }, BUTTON_FEEDBACK.duration)
       } else if (action === 'release') {
-        // 释放：清除激活状态
-        setActiveButton(null)
+        setActiveButton((prev) => (prev === buttonName ? null : prev))
       }
 
-      try {
-        const streamingButtonName = getStreamingButtonName(buttonName as any)
-        await controllerService.sendButton(streamingButtonName, action, action === 'tap' ? 50 : 0)
-      } catch {}
+      const streamingButtonName = getStreamingButtonName(buttonName as any)
+      void controllerService.sendButton(streamingButtonName, action, action === 'tap' ? 50 : 0).catch(() => undefined)
     },
     [sessionId]
   )
@@ -1171,6 +1243,7 @@ export function MobileVirtualController({
             config={config}
             isActive={activeButton === config.name}
             onClick={handleButtonClick}
+            onAnalogTrigger={handleAnalogTrigger}
           />
         ))}
 
@@ -1208,6 +1281,7 @@ export function MobileVirtualController({
             config={config}
             isActive={activeButton === config.name}
             onClick={handleButtonClick}
+            onAnalogTrigger={handleAnalogTrigger}
           />
         ))}
 

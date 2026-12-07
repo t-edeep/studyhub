@@ -109,6 +109,28 @@ namespace RemotePlay.Contracts.Services
         /// 获取主机最近下发的 DualSense 扳机效果和光条状态（推送格式），没有时为 null
         /// </summary>
         Task<(object? TriggerEffects, object? Lightbar)> GetDualSenseStateAsync(Guid sessionId);
+
+        /// <summary>
+        /// 原子同步按键掩码、扳机与摇杆快照（带单调序号防乱序，彻底防止松开事件丢失导致卡键）
+        /// </summary>
+        Task SyncStateAsync(
+            Guid sessionId,
+            long sequence,
+            ulong buttonsMask,
+            bool digitalL2,
+            bool digitalR2,
+            float? leftX = null,
+            float? leftY = null,
+            float? rightX = null,
+            float? rightY = null,
+            float? analogL2 = null,
+            float? analogR2 = null,
+            CancellationToken ct = default);
+
+        /// <summary>
+        /// 立即释放所有按键、扳机与摇杆归零（页面切后台、失焦或手柄隐藏时兜底防卡死）
+        /// </summary>
+        Task ReleaseAllInputsAsync(Guid sessionId, CancellationToken ct = default);
     }
 }
 

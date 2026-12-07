@@ -128,6 +128,7 @@ namespace RemotePlay.Services.WebRTC
                 var peerConnection = new RTCPeerConnection(config, portRange: portRange);
 
                 RTCDataChannel? keepaliveDataChannel = null;
+                RTCDataChannel? controllerDataChannel = null;
                 try
                 {
                     var dataChannelInit = new RTCDataChannelInit
@@ -141,6 +142,19 @@ namespace RemotePlay.Services.WebRTC
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Failed to create keepalive DataChannel: {SessionId}", sessionId);
+                }
+
+                try
+                {
+                    var controllerChannelInit = new RTCDataChannelInit
+                    {
+                        ordered = true
+                    };
+                    controllerDataChannel = await peerConnection.createDataChannel("controller", controllerChannelInit);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to create controller DataChannel: {SessionId}", sessionId);
                 }
                 
                 var receiver = new WebRTCReceiver(
@@ -168,39 +182,71 @@ namespace RemotePlay.Services.WebRTC
 
                 _sessions.TryAdd(sessionId, session);
 
-                receiver.OnDisconnected += async (s, e) =>
+                if (controllerDataChannel != null)
                 {
-                    await RemoveSessionAsync(sessionId);
-                };
-                
-                receiver.OnIceRestartRequested += async (s, e) =>
-                {
-                    await TryIceRestartAsync(sessionId);
-                };
+                    controllerDataChannel.onmessage += (dc, protocol, data) =>
+                    {
+                        if (data == null || data.Length == 0)
+                        {
+                            return;
+                        }
+                        _ = HandleControllerDataChannelMessageAsync(session, data);
+                    };
+                }
 
-                receiver.OnKeyframeRequested += async (s, e) =>
+                receiver.OnDisconnected += (s, e) =>
                 {
-                    if (_streamingService != null && session.StreamingSessionId.HasValue)
+                    _ = Task.Run(async () =>
                     {
                         try
                         {
-                            var stream = await _streamingService.GetStreamAsync(session.StreamingSessionId.Value);
-                            if (stream != null)
-                            {
-                                await stream.RequestKeyframeAsync();
-                            }
+                            await RemoveSessionAsync(sessionId);
                         }
                         catch (Exception ex)
                         {
-                            _logger.LogError(ex, "Failed to request keyframe");
+                            _logger.LogWarning(ex, "Error in OnDisconnected handler: {SessionId}", sessionId);
                         }
-                    }
+                    });
                 };
 
-                var offer = peerConnection.createOffer();
-                await peerConnection.setLocalDescription(offer);
+                receiver.OnIceRestartRequested += (s, e) =>
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await TryIceRestartAsync(sessionId);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "Error in OnIceRestartRequested handler: {SessionId}", sessionId);
+                        }
+                    });
+                };
 
-                var tcs = new TaskCompletionSource<bool>();
+                receiver.OnKeyframeRequested += (s, e) =>
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        if (_streamingService != null && session.StreamingSessionId.HasValue)
+                        {
+                            try
+                            {
+                                var stream = await _streamingService.GetStreamAsync(session.StreamingSessionId.Value);
+                                if (stream != null)
+                                {
+                                    await stream.RequestKeyframeAsync();
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogError(ex, "Failed to request keyframe");
+                            }
+                        }
+                    });
+                };
+
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 int candidateCount = 0;
                 int hostCandidateCount = 0;
                 int srflxCandidateCount = 0;
@@ -213,51 +259,74 @@ namespace RemotePlay.Services.WebRTC
 
                 bool CheckAndCompleteEarly()
                 {
-                    if (!hasTurnServers || gatheringComplete || relayCandidateCount < 1)
+                    if (gatheringComplete)
+                        return false;
+
+                    if (!hasTurnServers)
+                    {
+                        if (hostCandidateCount >= 1 && srflxCandidateCount >= 1)
+                        {
+                            gatheringComplete = true;
+                            tcs.TrySetResult(true);
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    if (relayCandidateCount < 1)
                         return false;
 
                     var elapsedMs = (DateTime.UtcNow - startTime).TotalMilliseconds;
                     if (elapsedMs < minWaitTimeForTurnMs)
                         return false;
 
-                    bool canEarlyComplete = elapsedMs >= minWaitTimeForTurnMs && relayCandidateCount >= 1;
+                    gatheringComplete = true;
+                    tcs.TrySetResult(true);
+                    return true;
+                }
 
-                    if (canEarlyComplete)
+                // Subscribe BEFORE setLocalDescription so synchronous host UDP candidates are captured immediately
+                peerConnection.onicegatheringstatechange += (state) =>
+                {
+                    if (state == RTCIceGatheringState.complete && !gatheringComplete)
                     {
                         gatheringComplete = true;
                         tcs.TrySetResult(true);
-                        return true;
                     }
-
-                    return false;
-                }
+                };
 
                 peerConnection.onicecandidate += (candidate) =>
                 {
                     if (candidate != null)
                     {
                         candidateCount++;
-                        
+
                         var candidateStr = candidate.candidate?.ToLowerInvariant() ?? "";
                         if (candidateStr.Contains("typ host"))
+                        {
                             hostCandidateCount++;
+                            CheckAndCompleteEarly();
+                        }
                         else if (candidateStr.Contains("typ srflx"))
+                        {
                             srflxCandidateCount++;
+                            CheckAndCompleteEarly();
+                        }
                         else if (candidateStr.Contains("typ relay"))
                         {
                             relayCandidateCount++;
                             CheckAndCompleteEarly();
                         }
-                        
+
                         try { peerConnection.addLocalIceCandidate(candidate); }
                         catch { }
-                        
+
                         try
                         {
                             if (_sessions.TryGetValue(sessionId, out var existingSession))
                             {
                                 var candidateWithUfrag = EnsureCandidateHasUfrag(candidate.candidate, existingSession.PeerConnection);
-                                
+
                                 existingSession.AddPendingIceCandidate(new RTCIceCandidateInit
                                 {
                                     candidate = candidateWithUfrag,
@@ -278,35 +347,37 @@ namespace RemotePlay.Services.WebRTC
                     }
                 };
 
-                int baseTimeoutMs = isForceUseTurn ? 15000 : (hasTurnServers ? 10000 : 2000);
+                var offer = peerConnection.createOffer();
+                await peerConnection.setLocalDescription(offer);
+
+                int baseTimeoutMs = isForceUseTurn ? 15000 : (hasTurnServers ? 10000 : 450);
                 int waitTimeoutMs = baseTimeoutMs + (turnServers.Count * 3000);
-                
+
                 if (hasTurnServers)
                 {
                     const int checkIntervalMs = 500;
                     var remainingTime = waitTimeoutMs;
-                    
+
                     while (!gatheringComplete && remainingTime > 0)
                     {
                         var checkDelay = Math.Min(checkIntervalMs, remainingTime);
                         await Task.WhenAny(tcs.Task, Task.Delay(checkDelay));
-                        
-                        if (tcs.Task.IsCompleted)
+
+                        if (tcs.Task.IsCompleted || CheckAndCompleteEarly())
                         {
                             break;
                         }
-                        
-                        if (CheckAndCompleteEarly())
-                        {
-                            break;
-                        }
-                        
+
                         remainingTime -= checkDelay;
                     }
                 }
                 else
                 {
                     await Task.WhenAny(tcs.Task, Task.Delay(waitTimeoutMs));
+                    if (hostCandidateCount >= 1)
+                    {
+                        gatheringComplete = true;
+                    }
                 }
 
                 if (!gatheringComplete)
@@ -423,10 +494,11 @@ namespace RemotePlay.Services.WebRTC
                     _logger.LogWarning("No m=audio line found in Answer SDP");
                 }
 
+                var normalizedAnswerSdp = NormalizeAnswerSdpForSipSorcery(answerSdp);
                 var answer = new RTCSessionDescriptionInit
                 {
                     type = RTCSdpType.answer,
-                    sdp = answerSdp
+                    sdp = normalizedAnswerSdp
                 };
 
                 var result = session.PeerConnection.setRemoteDescription(answer);
@@ -567,16 +639,21 @@ namespace RemotePlay.Services.WebRTC
 
                     if (result == SetDescriptionResultEnum.VideoIncompatible)
                     {
+                        var videoLines = string.Join(" | ", answerSdp
+                            .Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries)
+                            .Where(l => l.StartsWith("m=video", StringComparison.OrdinalIgnoreCase) ||
+                                        l.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase) ||
+                                        l.StartsWith("a=fmtp:", StringComparison.OrdinalIgnoreCase)));
                         if (signalingState == RTCSignalingState.have_remote_pranswer ||
                             signalingState == RTCSignalingState.stable)
                         {
-                            _logger.LogWarning("Video incompatible, but signaling state changed to {Signaling}; allowing connection to continue", signalingState);
+                            _logger.LogWarning("Video incompatible, but signaling state changed to {Signaling}; allowing connection to continue. Answer codecs: {VideoLines}", signalingState, videoLines);
                             return true;
                         }
                         else
                         {
-                            _logger.LogError("Video incompatible and Answer was not applied, signaling state: {Signaling}", signalingState);
-                            return true;
+                            _logger.LogError("Video incompatible and Answer was not applied, signaling state: {Signaling}. Answer codecs: {VideoLines}", signalingState, videoLines);
+                            return false;
                         }
                     }
                     else if (result == SetDescriptionResultEnum.AudioIncompatible)
@@ -881,15 +958,15 @@ namespace RemotePlay.Services.WebRTC
                         }
                     }
 
-                    if (_controllerService != null && Guid.TryParse(sessionId, out var sessionGuid))
+                    if (!streamStillUsed && _controllerService != null && session.StreamingSessionId.HasValue)
                     {
                         try
                         {
-                            await _controllerService.DisconnectAsync(sessionGuid);
+                            await _controllerService.DisconnectAsync(session.StreamingSessionId.Value);
                         }
                         catch (Exception controllerEx)
                         {
-                            _logger.LogWarning(controllerEx, "Error disconnecting controller: {SessionId}", sessionId);
+                            _logger.LogWarning(controllerEx, "Error disconnecting controller: {StreamingSessionId}", session.StreamingSessionId.Value);
                         }
                     }
 
@@ -910,6 +987,120 @@ namespace RemotePlay.Services.WebRTC
         public void RemoveSession(string sessionId)
         {
             _ = RemoveSessionAsync(sessionId);
+        }
+
+        private async Task HandleControllerDataChannelMessageAsync(WebRTCSession session, byte[] data)
+        {
+            if (_controllerService == null)
+            {
+                return;
+            }
+
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(data);
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("t", out var typeProp))
+                {
+                    return;
+                }
+
+                Guid? targetSessionId = session.StreamingSessionId;
+                if (!targetSessionId.HasValue &&
+                    root.TryGetProperty("sid", out var sidProp) &&
+                    sidProp.ValueKind == System.Text.Json.JsonValueKind.String &&
+                    Guid.TryParse(sidProp.GetString(), out var parsedSid))
+                {
+                    targetSessionId = parsedSid;
+                }
+
+                if (!targetSessionId.HasValue)
+                {
+                    return;
+                }
+
+                var msgType = typeProp.GetString();
+                switch (msgType)
+                {
+                    case "state":
+                    {
+                        long seq = root.TryGetProperty("seq", out var seqP) && seqP.TryGetInt64(out var sVal) ? sVal : 0;
+                        uint bLow = root.TryGetProperty("bl", out var blP) && blP.TryGetUInt32(out var blVal) ? blVal : 0;
+                        uint bHigh = root.TryGetProperty("bh", out var bhP) && bhP.TryGetUInt32(out var bhVal) ? bhVal : 0;
+                        ulong buttonsMask = ((ulong)bHigh << 32) | bLow;
+                        bool digL2 = root.TryGetProperty("dl2", out var dl2P) && dl2P.ValueKind == System.Text.Json.JsonValueKind.True;
+                        bool digR2 = root.TryGetProperty("dr2", out var dr2P) && dr2P.ValueKind == System.Text.Json.JsonValueKind.True;
+                        float? lx = root.TryGetProperty("lx", out var lxP) && lxP.TryGetSingle(out var lxVal) ? lxVal : null;
+                        float? ly = root.TryGetProperty("ly", out var lyP) && lyP.TryGetSingle(out var lyVal) ? lyVal : null;
+                        float? rx = root.TryGetProperty("rx", out var rxP) && rxP.TryGetSingle(out var rxVal) ? rxVal : null;
+                        float? ry = root.TryGetProperty("ry", out var ryP) && ryP.TryGetSingle(out var ryVal) ? ryVal : null;
+                        float? l2 = root.TryGetProperty("l2", out var l2P) && l2P.TryGetSingle(out var l2Val) ? l2Val : null;
+                        float? r2 = root.TryGetProperty("r2", out var r2P) && r2P.TryGetSingle(out var r2Val) ? r2Val : null;
+
+                        await _controllerService.SyncStateAsync(
+                            targetSessionId.Value,
+                            seq,
+                            buttonsMask,
+                            digL2,
+                            digR2,
+                            lx,
+                            ly,
+                            rx,
+                            ry,
+                            l2,
+                            r2);
+                        break;
+                    }
+                    case "btn":
+                    {
+                        if (!root.TryGetProperty("b", out var bProp))
+                            return;
+                        var btnStr = bProp.GetString();
+                        if (string.IsNullOrWhiteSpace(btnStr) ||
+                            !Enum.TryParse<Services.Streaming.Controller.FeedbackEvent.ButtonType>(btnStr.ToUpperInvariant(), out var btnType))
+                        {
+                            return;
+                        }
+                        var actStr = root.TryGetProperty("a", out var aProp) ? aProp.GetString()?.ToLowerInvariant() : "tap";
+                        var action = actStr switch
+                        {
+                            "press" => IControllerService.ButtonAction.PRESS,
+                            "release" => IControllerService.ButtonAction.RELEASE,
+                            _ => IControllerService.ButtonAction.TAP
+                        };
+                        int delay = root.TryGetProperty("d", out var dProp) && dProp.TryGetInt32(out var dVal) ? dVal : 50;
+                        await _controllerService.ButtonAsync(targetSessionId.Value, btnType, action, delay);
+                        break;
+                    }
+                    case "trig":
+                    {
+                        float? l2 = root.TryGetProperty("l2", out var l2P) && l2P.TryGetSingle(out var l2Val) ? l2Val : null;
+                        float? r2 = root.TryGetProperty("r2", out var r2P) && r2P.TryGetSingle(out var r2Val) ? r2Val : null;
+                        await _controllerService.SetTriggersAsync(targetSessionId.Value, l2, r2);
+                        break;
+                    }
+                    case "sticks":
+                    {
+                        float lx = root.TryGetProperty("lx", out var lxP) && lxP.TryGetSingle(out var lxVal) ? lxVal : 0f;
+                        float ly = root.TryGetProperty("ly", out var lyP) && lyP.TryGetSingle(out var lyVal) ? lyVal : 0f;
+                        float rx = root.TryGetProperty("rx", out var rxP) && rxP.TryGetSingle(out var rxVal) ? rxVal : 0f;
+                        float ry = root.TryGetProperty("ry", out var ryP) && ryP.TryGetSingle(out var ryVal) ? ryVal : 0f;
+                        await Task.WhenAll(
+                            _controllerService.StickAsync(targetSessionId.Value, "left", null, null, (lx, ly)),
+                            _controllerService.StickAsync(targetSessionId.Value, "right", null, null, (rx, ry)));
+                        break;
+                    }
+                    case "reset":
+                    {
+                        await _controllerService.ReleaseAllInputsAsync(targetSessionId.Value);
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Error processing controller DataChannel message");
+            }
         }
         
         /// <summary>

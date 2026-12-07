@@ -22,6 +22,19 @@ export const virtualJoystickActiveState: { left: boolean; right: boolean } = {
   right: false,
 }
 
+// 全局虚拟线性扳机状态（0 ~ 1）
+export const virtualTriggerState: {
+  l2: number
+  r2: number
+  activeL2: boolean
+  activeR2: boolean
+} = {
+  l2: 0,
+  r2: 0,
+  activeL2: false,
+  activeR2: false,
+}
+
 // 设置虚拟摇杆值
 export function setVirtualStick(stick: 'left' | 'right', x: number, y: number) {
   const target = stick === 'left' ? virtualStickState.leftStick : virtualStickState.rightStick
@@ -38,7 +51,19 @@ export function setVirtualStickActive(stick: 'left' | 'right', active: boolean) 
   }
 }
 
-// 重置虚拟摇杆状态
+// 设置虚拟扳机模拟值（0 ~ 1）
+export function setVirtualTrigger(trigger: 'l2' | 'r2', value: number, active?: boolean) {
+  const clamped = Math.max(0, Math.min(1, value))
+  if (trigger === 'l2') {
+    virtualTriggerState.l2 = clamped
+    virtualTriggerState.activeL2 = active ?? clamped > 0
+  } else {
+    virtualTriggerState.r2 = clamped
+    virtualTriggerState.activeR2 = active ?? clamped > 0
+  }
+}
+
+// 重置虚拟摇杆与虚拟扳机状态
 export function resetVirtualJoystick() {
   virtualStickState.leftStick.x = 0
   virtualStickState.leftStick.y = 0
@@ -46,5 +71,9 @@ export function resetVirtualJoystick() {
   virtualStickState.rightStick.y = 0
   virtualJoystickActiveState.left = false
   virtualJoystickActiveState.right = false
+  virtualTriggerState.l2 = 0
+  virtualTriggerState.r2 = 0
+  virtualTriggerState.activeL2 = false
+  virtualTriggerState.activeR2 = false
 }
 

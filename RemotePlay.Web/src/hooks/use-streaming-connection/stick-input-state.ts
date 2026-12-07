@@ -14,6 +14,7 @@ import {
 import {
   virtualStickState,
   virtualJoystickActiveState,
+  virtualTriggerState,
   resetVirtualJoystick,
 } from './virtual-joystick-state'
 
@@ -213,13 +214,20 @@ export const useStickInputState = () => {
     const leftDeadzone = applyRadialDeadzone(leftRaw.x, leftRaw.y)
     const rightDeadzone = applyRadialDeadzone(rightRaw.x, rightRaw.y)
 
+    const mergedL2 = virtualTriggerState.activeL2
+      ? Math.max(triggerState.l2, virtualTriggerState.l2)
+      : triggerState.l2
+    const mergedR2 = virtualTriggerState.activeR2
+      ? Math.max(triggerState.r2, virtualTriggerState.r2)
+      : triggerState.r2
+
     return {
       leftX: applyHold('left', 'x', leftDeadzone.x, now),
       leftY: applyHold('left', 'y', leftDeadzone.y, now),
       rightX: applyHold('right', 'x', rightDeadzone.x, now),
       rightY: applyHold('right', 'y', rightDeadzone.y, now),
-      l2: clamp01(triggerState.l2),
-      r2: clamp01(triggerState.r2),
+      l2: clamp01(mergedL2),
+      r2: clamp01(mergedR2),
     }
   }, [applyHold, applyMouseDecay, applyRadialDeadzone])
 

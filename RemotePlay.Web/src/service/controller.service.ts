@@ -7,9 +7,34 @@ import {
 } from '@/types/controller'
 import type { DualSenseMotion, DualSenseTouchSlot } from '@/service/dualsense-hid.service'
 import { getApiBaseUrl, getHubUrl } from '@/utils/backend-url'
+import { resetVirtualJoystick, setVirtualTrigger } from '@/hooks/use-streaming-connection/virtual-joystick-state'
 
 // 控制器按钮类型
 export type ControllerButtonAction = 'press' | 'release' | 'tap'
+
+// PS5 按键掩码（与后端 ControllerService.GetButtonMask 完全一致）
+const BUTTON_BIT_MASKS: Record<string, number> = {
+  CROSS: 0x0001,
+  CIRCLE: 0x0002,
+  SQUARE: 0x0004,
+  TRIANGLE: 0x0008,
+  LEFT: 0x0010,
+  DPAD_LEFT: 0x0010,
+  UP: 0x0020,
+  DPAD_UP: 0x0020,
+  RIGHT: 0x0040,
+  DPAD_RIGHT: 0x0040,
+  DOWN: 0x0080,
+  DPAD_DOWN: 0x0080,
+  L1: 0x0100,
+  R1: 0x0200,
+  OPTIONS: 0x1000,
+  SHARE: 0x2000,
+  L3: 0x4000,
+  R3: 0x8000,
+  PS: 0x10000,
+  TOUCHPAD: 0x100000,
+}
 
 // 控制器连接状态
 export interface ControllerConnectionState {
@@ -18,17 +43,209 @@ export interface ControllerConnectionState {
   error?: string
 }
 
-// SignalR 控制器连接类
+// SignalR + WebRTC DataChannel 双通道低延迟控制器连接类
 export class ControllerService {
   private connection: signalR.HubConnection | null = null
+  private dataChannel: RTCDataChannel | null = null
   private isConnecting = false
   private isManualDisconnect = false
   private sessionId: string | null = null
+  private stateSeq = 0
+  private pressedButtons: Set<string> = new Set()
+  private tapTimers: Map<string, ReturnType<typeof setTimeout>> = new Map()
+  private analogL2 = 0
+  private analogR2 = 0
+  private lastStick = { lx: 0, ly: 0, rx: 0, ry: 0 }
   private connectionStateListeners: Set<(state: ControllerConnectionState) => void> = new Set()
   private rumbleListeners: Set<(event: ControllerRumbleEvent) => void> = new Set()
   private triggerEffectsListeners: Set<(event: ControllerTriggerEffectsEvent) => void> = new Set()
   private lightbarListeners: Set<(event: ControllerLightbarEvent) => void> = new Set()
   private motionResetListeners: Set<() => void> = new Set()
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      const releaseOnBackground = () => {
+        if (this.pressedButtons.size > 0 || this.analogL2 > 0 || this.analogR2 > 0) {
+          this.releaseAllInputs()
+        }
+      }
+      window.addEventListener('blur', releaseOnBackground)
+      window.addEventListener('pagehide', releaseOnBackground)
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') {
+          releaseOnBackground()
+        }
+      })
+    }
+  }
+
+  /**
+   * 绑定 WebRTC DataChannel（局域网 UDP 直连，~1-3ms 超低延迟，绕过公网隧道排队）
+   */
+  attachDataChannel(channel: RTCDataChannel | null): void {
+    this.dataChannel = channel
+    if (!channel) {
+      return
+    }
+
+    const syncWhenOpen = () => {
+      if (this.sessionId) {
+        this.pushAuthoritativeState(true)
+        this.notifyStateChange({ isConnected: true, isConnecting: false })
+      }
+    }
+
+    if (channel.readyState === 'open') {
+      syncWhenOpen()
+    } else {
+      channel.addEventListener('open', syncWhenOpen, { once: true })
+    }
+  }
+
+  private trySendViaDataChannel(payload: Record<string, unknown>): boolean {
+    if (
+      this.dataChannel &&
+      this.dataChannel.readyState === 'open' &&
+      this.sessionId &&
+      this.dataChannel.bufferedAmount < 65536
+    ) {
+      try {
+        this.dataChannel.send(JSON.stringify({ ...payload, sid: this.sessionId }))
+        return true
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+
+  private computeButtonsMask(): { low: number; high: number; digitalL2: boolean; digitalR2: boolean } {
+    let mask = 0
+    let digitalL2 = false
+    let digitalR2 = false
+    this.pressedButtons.forEach((btn) => {
+      if (btn === 'L2') {
+        digitalL2 = true
+      } else if (btn === 'R2') {
+        digitalR2 = true
+      } else {
+        const bit = BUTTON_BIT_MASKS[btn]
+        if (bit) {
+          mask |= bit
+        }
+      }
+    })
+    return {
+      low: mask >>> 0,
+      high: 0,
+      digitalL2,
+      digitalR2,
+    }
+  }
+
+  /**
+   * 发送带单调序号的完整按键/扳机/摇杆快照（幂等同步，彻底杜绝丢包或乱序导致 R2/按键卡死）
+   */
+  pushAuthoritativeState(includeSticks = false): boolean {
+    if (!this.sessionId) {
+      return false
+    }
+
+    const seq = ++this.stateSeq
+    const { low, high, digitalL2, digitalR2 } = this.computeButtonsMask()
+    const l2Val = digitalL2 ? 1 : this.analogL2
+    const r2Val = digitalR2 ? 1 : this.analogR2
+
+    const dcPayload: Record<string, unknown> = {
+      t: 'state',
+      seq,
+      bl: low,
+      bh: high,
+      dl2: digitalL2,
+      dr2: digitalR2,
+      l2: l2Val,
+      r2: r2Val,
+    }
+    if (includeSticks) {
+      dcPayload.lx = this.lastStick.lx
+      dcPayload.ly = this.lastStick.ly
+      dcPayload.rx = this.lastStick.rx
+      dcPayload.ry = this.lastStick.ry
+    }
+
+    if (this.trySendViaDataChannel(dcPayload)) {
+      return true
+    }
+
+    if (this.connection && this.connection.state === signalR.HubConnectionState.Connected) {
+      this.connection
+        .send(
+          'SyncState',
+          this.sessionId,
+          seq,
+          low,
+          high,
+          digitalL2,
+          digitalR2,
+          includeSticks ? this.lastStick.lx : null,
+          includeSticks ? this.lastStick.ly : null,
+          includeSticks ? this.lastStick.rx : null,
+          includeSticks ? this.lastStick.ry : null,
+          l2Val,
+          r2Val
+        )
+        .catch(() => undefined)
+      return true
+    }
+
+    return false
+  }
+
+  /**
+   * 设置虚拟或实体线性扳机值（0 ~ 1），立即以 0ms 延迟同步到主机
+   */
+  setAnalogTrigger(trigger: 'L2' | 'R2', value: number): void {
+    const clamped = Math.max(0, Math.min(1, value))
+    if (trigger === 'L2') {
+      this.analogL2 = clamped
+      if (clamped <= 0) {
+        this.pressedButtons.delete('L2')
+      }
+      setVirtualTrigger('l2', clamped, clamped > 0)
+    } else {
+      this.analogR2 = clamped
+      if (clamped <= 0) {
+        this.pressedButtons.delete('R2')
+      }
+      setVirtualTrigger('r2', clamped, clamped > 0)
+    }
+    this.pushAuthoritativeState(false)
+  }
+
+  /**
+   * 立即释放所有按键、扳机与摇杆（失焦、切后台、手柄卸载或断连恢复时兜底）
+   */
+  releaseAllInputs(): void {
+    this.tapTimers.forEach((timer) => clearTimeout(timer))
+    this.tapTimers.clear()
+    this.pressedButtons.clear()
+    this.analogL2 = 0
+    this.analogR2 = 0
+    this.lastStick = { lx: 0, ly: 0, rx: 0, ry: 0 }
+    resetVirtualJoystick()
+
+    if (!this.sessionId) {
+      return
+    }
+
+    this.stateSeq++
+    if (!this.trySendViaDataChannel({ t: 'reset' })) {
+      if (this.connection && this.connection.state === signalR.HubConnectionState.Connected) {
+        this.connection.send('ReleaseAll', this.sessionId).catch(() => undefined)
+      }
+    }
+    this.pushAuthoritativeState(true)
+  }
 
   /**
    * 连接到控制器 Hub
@@ -185,6 +402,19 @@ export class ControllerService {
         })
       })
 
+      this.connection.onreconnected(async () => {
+        if (this.sessionId && this.connection) {
+          try {
+            await this.connection.invoke('ConnectController', this.sessionId)
+            await this.connection.invoke('StartController', this.sessionId)
+            this.pushAuthoritativeState(true)
+            this.notifyStateChange({ isConnected: true, isConnecting: false })
+          } catch {
+            // ignore transient errors during auto-reconnect
+          }
+        }
+      })
+
       this.connection.onclose((error) => {
         if (error) {
           console.warn('⚠️ SignalR 连接已关闭（错误:', error.message, '）')
@@ -299,6 +529,8 @@ export class ControllerService {
    * 断开控制器连接
    */
   async disconnect(): Promise<void> {
+    this.releaseAllInputs()
+    this.dataChannel = null
     if (this.connection) {
       try {
         this.isManualDisconnect = true
@@ -349,162 +581,117 @@ export class ControllerService {
   }
 
   /**
-   * 发送控制器按钮命令（SignalR）
+   * 发送控制器按钮命令（优先走局域网 WebRTC DataChannel 幂等快照，其次走 SignalR 无阻塞帧，最后 HTTP 兜底）
    */
   async sendButton(
     buttonName: string,
     action: ControllerButtonAction = 'tap',
     delayMs: number = 0
   ): Promise<void> {
-    // 如果正在连接，等待连接完成（最多等待2秒）
-    if (this.isConnecting) {
-      console.warn('⚠️ SignalR 正在连接中，等待完成...')
-      for (let i = 0; i < 20; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        if (!this.isConnecting) {
-          break
-        }
-      }
+    const normalizedBtn = buttonName.trim().toUpperCase()
+
+    // Cancel any pending synthetic tap release on this button
+    const existingTap = this.tapTimers.get(normalizedBtn)
+    if (existingTap) {
+      clearTimeout(existingTap)
+      this.tapTimers.delete(normalizedBtn)
     }
 
-    // 检查 SignalR 连接状态
-    const isConnected =
-      this.connection &&
-      this.connection.state === signalR.HubConnectionState.Connected
-
-    if (!isConnected) {
-      // 如果正在连接，再等待一下
-      if (this.isConnecting) {
-        console.warn('⚠️ SignalR 连接仍在进行中，等待完成...')
-        await new Promise((resolve) => setTimeout(resolve, 500))
+    if (action === 'press') {
+      this.pressedButtons.add(normalizedBtn)
+      if (normalizedBtn === 'L2') this.analogL2 = 1
+      if (normalizedBtn === 'R2') this.analogR2 = 1
+      if (this.pushAuthoritativeState(false)) {
+        return
       }
-
-      // 再次检查连接状态
-      const stillNotConnected =
-        !this.connection ||
-        this.connection.state !== signalR.HubConnectionState.Connected
-
-      if (stillNotConnected && !this.isConnecting && this.sessionId) {
-        // 只有在不在连接中时才尝试连接
-        console.warn('⚠️ SignalR 连接断开，尝试重新连接...')
-        await this.connect(this.sessionId)
-
-        // 再次检查连接状态
-        const reconnectSuccess =
-          this.connection &&
-          this.connection.state === signalR.HubConnectionState.Connected
-
-        if (!reconnectSuccess) {
-          throw new Error('SignalR 重连失败')
+    } else if (action === 'release') {
+      this.pressedButtons.delete(normalizedBtn)
+      if (normalizedBtn === 'L2') {
+        this.analogL2 = 0
+        setVirtualTrigger('l2', 0, false)
+      }
+      if (normalizedBtn === 'R2') {
+        this.analogR2 = 0
+        setVirtualTrigger('r2', 0, false)
+      }
+      if (this.pushAuthoritativeState(false)) {
+        return
+      }
+    } else {
+      // 'tap': press immediately at 0ms, then release cleanly after tap duration
+      const tapHoldMs = Math.max(35, delayMs || 50)
+      this.pressedButtons.add(normalizedBtn)
+      if (normalizedBtn === 'L2') this.analogL2 = 1
+      if (normalizedBtn === 'R2') this.analogR2 = 1
+      const sentInstant = this.pushAuthoritativeState(false)
+      const timer = setTimeout(() => {
+        this.tapTimers.delete(normalizedBtn)
+        this.pressedButtons.delete(normalizedBtn)
+        if (normalizedBtn === 'L2') this.analogL2 = 0
+        if (normalizedBtn === 'R2') this.analogR2 = 0
+        if (!this.pushAuthoritativeState(false) && this.sessionId) {
+          sendControllerButtonHTTP(this.sessionId, normalizedBtn, 'release', 0).catch(() => undefined)
         }
-      } else if (stillNotConnected) {
-        throw new Error('SignalR 连接不可用')
+      }, tapHoldMs)
+      this.tapTimers.set(normalizedBtn, timer)
+      if (sentInstant) {
+        return
       }
-    }
-
-    if (!this.connection || this.connection.state !== signalR.HubConnectionState.Connected) {
-      throw new Error('SignalR 连接不可用')
     }
 
     if (!this.sessionId) {
-      throw new Error('没有活动的 Remote Play Session')
+      return
     }
 
-    const actualDelay = action === 'tap' ? delayMs || 100 : delayMs || 0
-    console.log('📤 SignalR 调用 Button:', {
-      sessionId: this.sessionId,
-      buttonName,
-      action,
-      delayMs: actualDelay,
-      connectionState: this.connection?.state,
-    })
-    await this.connection.invoke('Button', this.sessionId, buttonName, action, actualDelay)
-    console.log('✅ SignalR Button 调用成功')
+    // Fallback when neither DataChannel nor SignalR is open yet
+    if (!this.isConnecting && (!this.connection || this.connection.state === signalR.HubConnectionState.Disconnected)) {
+      this.connect(this.sessionId).catch(() => undefined)
+    }
+    await sendControllerButtonHTTP(this.sessionId, normalizedBtn, action, action === 'tap' ? delayMs || 50 : 0)
   }
 
   /**
-   * 发送摇杆输入（SignalR）
+   * 发送摇杆输入（优先走局域网 WebRTC DataChannel，其次 SignalR 无阻塞 send）
    */
   async sendStick(
     stickType: 'left' | 'right',
     x: number,
     y: number
   ): Promise<void> {
-    // 快速检查连接状态，如果已断开或正在断开，直接返回（不抛出错误）
-    if (!this.connection || !this.sessionId) {
-      return // 静默返回，不记录错误
+    if (!this.sessionId) {
+      return
     }
 
-    const connectionState = this.connection.state
-    if (
-      connectionState === signalR.HubConnectionState.Disconnected ||
-      connectionState === signalR.HubConnectionState.Disconnecting
-    ) {
-      return // 连接已断开或正在断开，静默返回
-    }
-
-    // 如果正在连接，等待连接完成（最多等待2秒）
-    if (this.isConnecting) {
-      console.warn('⚠️ SignalR 正在连接中，等待完成...')
-      for (let i = 0; i < 20; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        if (!this.isConnecting) {
-          break
-        }
-      }
-    }
-
-    // 再次检查连接状态（可能在等待过程中连接已断开）
-    if (
-      !this.connection ||
-      this.connection.state !== signalR.HubConnectionState.Connected ||
-      !this.sessionId
-    ) {
-      return // 静默返回
-    }
-
-    // 确保值在 -1 到 1 之间
     const clampedX = Math.max(-1, Math.min(1, x))
     const clampedY = Math.max(-1, Math.min(1, y))
+    if (stickType === 'left') {
+      this.lastStick.lx = clampedX
+      this.lastStick.ly = clampedY
+    } else {
+      this.lastStick.rx = clampedX
+      this.lastStick.ry = clampedY
+    }
 
-    // 减少日志输出，避免控制台刷屏（只在值较大时记录）
-    try {
-      // 调用后端的摇杆 API
-      if (stickType === 'left') {
-        await this.connection.invoke('SetLeftStick', this.sessionId, clampedX, clampedY)
-      } else {
-        await this.connection.invoke('SetRightStick', this.sessionId, clampedX, clampedY)
-      }
-    } catch (error: any) {
-      // 如果错误是因为连接已关闭，静默处理（不记录错误）
-      if (
-        error?.message?.includes('connection being closed') ||
-        error?.message?.includes('connection closed') ||
-        error?.message?.includes('Invocation canceled')
-      ) {
-        // 连接已关闭，这是正常的断开流程，不需要记录错误
-        return
-      }
+    if (
+      this.trySendViaDataChannel({
+        t: 'sticks',
+        lx: this.lastStick.lx,
+        ly: this.lastStick.ly,
+        rx: this.lastStick.rx,
+        ry: this.lastStick.ry,
+      })
+    ) {
+      return
+    }
 
-      console.error('❌ SignalR Stick 调用失败:', error)
-      // 如果 SignalR 失败且连接仍然可用，尝试使用 HTTP API 备用方案
-      if (this.connection && this.connection.state === signalR.HubConnectionState.Connected && this.sessionId) {
-        try {
-          await sendControllerStickHTTP(this.sessionId, stickType, clampedX, clampedY)
-        } catch (httpError) {
-          console.error('❌ HTTP Stick 调用也失败:', httpError)
-          // 不抛出错误，静默失败
-        }
-      }
+    if (this.connection && this.connection.state === signalR.HubConnectionState.Connected) {
+      const hubMethod = stickType === 'left' ? 'SetLeftStick' : 'SetRightStick'
+      this.connection.send(hubMethod, this.sessionId, clampedX, clampedY).catch(() => undefined)
     }
   }
 
   /**
-   * 同时发送左右摇杆数据（推荐方法，更高效）
-   * @param leftX 左摇杆 X 轴 (-1 到 1)
-   * @param leftY 左摇杆 Y 轴 (-1 到 1)
-   * @param rightX 右摇杆 X 轴 (-1 到 1)
-   * @param rightY 右摇杆 Y 轴 (-1 到 1)
+   * 同时发送左右摇杆数据（优先局域网 WebRTC DataChannel，其次 SignalR 无阻塞 send）
    */
   async sendSticks(
     leftX: number,
@@ -512,149 +699,73 @@ export class ControllerService {
     rightX: number,
     rightY: number
   ): Promise<void> {
-    // 快速检查连接状态，如果已断开或正在断开，直接返回（不抛出错误）
-    if (!this.connection || !this.sessionId) {
-      return // 静默返回，不记录错误
+    if (!this.sessionId) {
+      return
     }
 
-    const connectionState = this.connection.state
-    if (
-      connectionState === signalR.HubConnectionState.Disconnected ||
-      connectionState === signalR.HubConnectionState.Disconnecting
-    ) {
-      return // 连接已断开或正在断开，静默返回
-    }
-
-    // 如果正在连接，等待连接完成（最多等待2秒）
-    if (this.isConnecting) {
-      console.warn('⚠️ SignalR 正在连接中，等待完成...')
-      for (let i = 0; i < 20; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        if (!this.isConnecting) {
-          break
-        }
-      }
-    }
-
-    // 再次检查连接状态（可能在等待过程中连接已断开）
-    if (
-      !this.connection ||
-      this.connection.state !== signalR.HubConnectionState.Connected ||
-      !this.sessionId
-    ) {
-      return // 静默返回
-    }
-
-    // 确保值在 -1 到 1 之间
     const clampedLeftX = Math.max(-1, Math.min(1, leftX))
     const clampedLeftY = Math.max(-1, Math.min(1, leftY))
     const clampedRightX = Math.max(-1, Math.min(1, rightX))
     const clampedRightY = Math.max(-1, Math.min(1, rightY))
 
-    try {
-      // 使用 SetSticks 方法同时发送左右摇杆（推荐方法）
-      await this.connection.invoke('SetSticks', this.sessionId, clampedLeftX, clampedLeftY, clampedRightX, clampedRightY)
-    } catch (error: any) {
-      // 如果错误是因为连接已关闭，静默处理（不记录错误）
-      if (
-        error?.message?.includes('connection being closed') ||
-        error?.message?.includes('connection closed') ||
-        error?.message?.includes('Invocation canceled')
-      ) {
-        // 连接已关闭，这是正常的断开流程，不需要记录错误
-        return
-      }
+    this.lastStick = {
+      lx: clampedLeftX,
+      ly: clampedLeftY,
+      rx: clampedRightX,
+      ry: clampedRightY,
+    }
 
-      console.error('❌ SignalR SetSticks 调用失败:', error)
-      // 如果 SetSticks 失败，尝试使用单独的 SetLeftStick 和 SetRightStick 方法
-      if (this.connection && this.connection.state === signalR.HubConnectionState.Connected && this.sessionId) {
-        try {
-          await Promise.all([
-            this.connection.invoke('SetLeftStick', this.sessionId, clampedLeftX, clampedLeftY),
-            this.connection.invoke('SetRightStick', this.sessionId, clampedRightX, clampedRightY),
-          ])
-        } catch (fallbackError) {
-          console.error('❌ 备用摇杆方法也失败:', fallbackError)
-          // 不抛出错误，静默失败
-        }
-      }
+    if (
+      this.trySendViaDataChannel({
+        t: 'sticks',
+        lx: clampedLeftX,
+        ly: clampedLeftY,
+        rx: clampedRightX,
+        ry: clampedRightY,
+      })
+    ) {
+      return
+    }
+
+    if (this.connection && this.connection.state === signalR.HubConnectionState.Connected) {
+      this.connection
+        .send('SetSticks', this.sessionId, clampedLeftX, clampedLeftY, clampedRightX, clampedRightY)
+        .catch(() => undefined)
     }
   }
 
   /**
-   * 发送扳机压力（L2/R2）
+   * 发送扳机压力（L2/R2，优先局域网 WebRTC DataChannel，其次 SignalR 无阻塞 send）
    */
   async sendTriggers(l2: number, r2: number): Promise<void> {
     if (!this.sessionId) {
-      throw new Error('没有活动的 Remote Play Session')
-    }
-
-    if (!this.connection) {
-      return
-    }
-
-    const connectionState = this.connection.state
-    if (
-      connectionState === signalR.HubConnectionState.Disconnected ||
-      connectionState === signalR.HubConnectionState.Disconnecting
-    ) {
-      return
-    }
-
-    if (this.isConnecting) {
-      console.warn('⚠️ SignalR 正在连接中，等待完成...')
-      for (let i = 0; i < 20; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        if (!this.isConnecting) {
-          break
-        }
-      }
-    }
-
-    if (
-      !this.connection ||
-      this.connection.state !== signalR.HubConnectionState.Connected ||
-      !this.sessionId
-    ) {
       return
     }
 
     const clampedL2 = Math.max(0, Math.min(1, l2))
     const clampedR2 = Math.max(0, Math.min(1, r2))
+    this.analogL2 = clampedL2
+    this.analogR2 = clampedR2
 
-    try {
-      await this.connection.invoke('SetTriggers', this.sessionId, clampedL2, clampedR2)
-    } catch (error: any) {
-      if (
-        error?.message?.includes('connection being closed') ||
-        error?.message?.includes('connection closed') ||
-        error?.message?.includes('Invocation canceled')
-      ) {
-        return
-      }
+    const effectiveL2 = this.pressedButtons.has('L2') ? 1 : clampedL2
+    const effectiveR2 = this.pressedButtons.has('R2') ? 1 : clampedR2
 
-      console.error('❌ SignalR SetTriggers 调用失败:', error)
-      if (this.connection && this.connection.state === signalR.HubConnectionState.Connected && this.sessionId) {
-        console.log('🔄 尝试使用 HTTP Trigger 备用方案...')
-        try {
-          await sendControllerTriggersHTTP(this.sessionId, clampedL2, clampedR2)
-          console.log('✅ HTTP Trigger 调用成功')
-        } catch (httpError) {
-          console.error('❌ HTTP Trigger 调用也失败:', httpError)
-        }
-      }
+    if (this.trySendViaDataChannel({ t: 'trig', l2: effectiveL2, r2: effectiveR2 })) {
+      return
+    }
+
+    if (this.connection && this.connection.state === signalR.HubConnectionState.Connected) {
+      this.connection.send('SetTriggers', this.sessionId, effectiveL2, effectiveR2).catch(() => undefined)
     }
   }
 
   /**
-   * 检查连接状态
+   * 检查连接状态（WebRTC DataChannel 或 SignalR 任一已就绪即视为可用）
    */
   isConnected(): boolean {
-    return (
-      !!this.connection &&
-      this.connection.state === signalR.HubConnectionState.Connected &&
-      !!this.sessionId
-    )
+    const dcReady = !!this.dataChannel && this.dataChannel.readyState === 'open'
+    const srReady = !!this.connection && this.connection.state === signalR.HubConnectionState.Connected
+    return !!this.sessionId && (dcReady || srReady)
   }
 
   /**

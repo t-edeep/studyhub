@@ -143,6 +143,7 @@ namespace RemotePlay.Services.Streaming.Receiver
             // 监听连接状态变化（同时更新缓存）
             _peerConnection.onconnectionstatechange += (state) =>
             {
+                var previousState = _cachedConnectionState;
                 _cachedConnectionState = state;
                 _lastStateCheckTime = DateTime.UtcNow;
                 _logger.LogInformation("📡 WebRTC connection state changed: {State} (video packets: {Count}, ICE state: {IceState})", 
@@ -151,41 +152,54 @@ namespace RemotePlay.Services.Streaming.Receiver
                 {
                     LogNegotiatedRtcpFeedback();
 
-                    // ✅ 解析 SDP，获取浏览器协商的 H264/HEVC Payload Type
                     TryDetectNegotiatedVideoPayloadTypes();
-                    
-                    // ✅ 检测浏览器实际选择的音频编解码器
                     DetectSelectedAudioCodec();
-                    
-                    // ✅ 初始化新的模块化视频处理管道（在 SDP 协商完成后）
-                    // 如果已经在 Answer 设置后提前初始化，这里不会重复初始化
-                _logger.LogInformation("🔍 Connection established, initializing video pipeline: _videoTrack={Track}, _peerConnection={Pc}", 
-                    _videoTrack != null, _peerConnection != null);
+
+                    _logger.LogInformation("🔍 Connection established, initializing video pipeline: _videoTrack={Track}, _peerConnection={Pc}", 
+                        _videoTrack != null, _peerConnection != null);
                     InitializeVideoPipeline();
-                _logger.LogInformation("🔍 Video pipeline initialization done: _videoPipeline={Pipeline}", _videoPipeline != null);
-                    
-                    // ✅ 启动连接保活机制
+                    _logger.LogInformation("🔍 Video pipeline initialization done: _videoPipeline={Pipeline}", _videoPipeline != null);
+
                     StartKeepalive();
+
+                    if (previousState == RTCPeerConnectionState.disconnected ||
+                        previousState == RTCPeerConnectionState.failed)
+                    {
+                        _logger.LogInformation("🔄 Connection restored from {PrevState}, requesting keyframe to resync video", previousState);
+                        OnKeyframeRequested?.Invoke(this, EventArgs.Empty);
+                    }
                 }
-                else if (state == RTCPeerConnectionState.failed || 
-                    state == RTCPeerConnectionState.disconnected ||
-                    state == RTCPeerConnectionState.closed)
+                else if (state == RTCPeerConnectionState.failed ||
+                         state == RTCPeerConnectionState.closed)
                 {
-                    _logger.LogWarning("⚠️ WebRTC connection lost: {State}", state);
-                    // ✅ 停止保活机制
+                    _logger.LogWarning("⚠️ WebRTC connection closed/failed: {State}", state);
                     StopKeepalive();
                     OnDisconnected?.Invoke(this, EventArgs.Empty);
                 }
-                else if (state == RTCPeerConnectionState.connected)
+                else if (state == RTCPeerConnectionState.disconnected)
                 {
-                    // ✅ 连接恢复时，如果之前是断开状态，可能需要请求关键帧
-                    // 这可以处理网络中断后的恢复场景
-                    if (_cachedConnectionState == RTCPeerConnectionState.disconnected ||
-                        _cachedConnectionState == RTCPeerConnectionState.failed)
+                    // Transient WebRTC disconnection: allow ICE recovery / ICE restart window (12s) before tearing down PS5 session
+                    _logger.LogWarning("⚠️ WebRTC connection transiently disconnected; allowing 12s recovery window before teardown");
+                    StopKeepalive();
+                    _ = Task.Run(async () =>
                     {
-                        _logger.LogInformation("🔄 Connection restored, requesting keyframe to resync video");
-                        OnKeyframeRequested?.Invoke(this, EventArgs.Empty);
-                    }
+                        try
+                        {
+                            await Task.Delay(12000);
+                            if (!_disposed && _peerConnection != null)
+                            {
+                                var current = _peerConnection.connectionState;
+                                if (current == RTCPeerConnectionState.disconnected ||
+                                    current == RTCPeerConnectionState.failed ||
+                                    current == RTCPeerConnectionState.closed)
+                                {
+                                    _logger.LogWarning("⚠️ WebRTC connection did not recover after 12s ({State}), closing session", current);
+                                    OnDisconnected?.Invoke(this, EventArgs.Empty);
+                                }
+                            }
+                        }
+                        catch { }
+                    });
                 }
             };
             
@@ -266,44 +280,72 @@ namespace RemotePlay.Services.Streaming.Receiver
             try
             {
                 string sdp = "";
-                if (_peerConnection?.localDescription?.sdp != null)
-                {
-                    sdp = _peerConnection.localDescription.sdp.ToString() ?? "";
-                }
-                // 若本地为空，尝试远端
-                if (string.IsNullOrWhiteSpace(sdp) && _peerConnection?.remoteDescription?.sdp != null)
+                if (_peerConnection?.remoteDescription?.sdp != null)
                 {
                     sdp = _peerConnection.remoteDescription.sdp.ToString() ?? "";
+                }
+                if (string.IsNullOrWhiteSpace(sdp) && _peerConnection?.localDescription?.sdp != null)
+                {
+                    sdp = _peerConnection.localDescription.sdp.ToString() ?? "";
                 }
                 if (string.IsNullOrWhiteSpace(sdp))
                 {
                     return;
                 }
-                
-                // 解析 a=rtpmap:<pt> H264/90000 或 H265/90000
+
                 var lines = sdp.Split('\n');
+                bool inVideoSection = false;
+                string? primaryVideoPt = null;
+                int? firstH264Pt = null;
+                int? firstHevcPt = null;
+
                 foreach (var raw in lines)
                 {
                     var line = raw.Trim();
-                    if (!line.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase))
+                    if (line.StartsWith("m=video", StringComparison.OrdinalIgnoreCase))
+                    {
+                        inVideoSection = true;
+                        var mParts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        if (mParts.Length > 3 && mParts[1] != "0")
+                        {
+                            primaryVideoPt = mParts[3];
+                        }
                         continue;
-                    
-                    // a=rtpmap:96 H264/90000
-                    var parts = line.Substring("a=rtpmap:".Length).Split(' ');
+                    }
+                    if (line.StartsWith("m=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        inVideoSection = false;
+                        continue;
+                    }
+                    if (!inVideoSection || !line.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var parts = line.Substring("a=rtpmap:".Length).Split(' ', StringSplitOptions.RemoveEmptyEntries);
                     if (parts.Length < 2) continue;
                     if (!int.TryParse(parts[0], out var pt)) continue;
-                    
+
                     var codecPart = parts[1].ToLowerInvariant();
                     if (codecPart.StartsWith("h264/"))
                     {
-                        _negotiatedPtH264 = pt;
-                        _logger.LogInformation("✅ Negotiated H264 PayloadType: {Pt}", pt);
+                        if (firstH264Pt == null || parts[0] == primaryVideoPt)
+                            firstH264Pt = pt;
                     }
                     else if (codecPart.StartsWith("h265/") || codecPart.StartsWith("hevc/"))
                     {
-                        _negotiatedPtHevc = pt;
-                        _logger.LogInformation("✅ Negotiated HEVC PayloadType: {Pt}", pt);
+                        if (firstHevcPt == null || parts[0] == primaryVideoPt)
+                            firstHevcPt = pt;
                     }
+                }
+
+                if (firstH264Pt.HasValue)
+                {
+                    _negotiatedPtH264 = firstH264Pt.Value;
+                    _logger.LogInformation("✅ Negotiated H264 PayloadType: {Pt}", _negotiatedPtH264);
+                }
+                if (firstHevcPt.HasValue)
+                {
+                    _negotiatedPtHevc = firstHevcPt.Value;
+                    _logger.LogInformation("✅ Negotiated HEVC PayloadType: {Pt}", _negotiatedPtHevc);
                 }
             }
             catch (Exception ex)
@@ -441,28 +483,34 @@ namespace RemotePlay.Services.Streaming.Receiver
         
         private void InitializeTracks()
         {
-            // ✅ 更新：Chrome 136+ 默认支持 WebRTC H265/HEVC 编码
-            // 因此同时提供 H.264 和 HEVC 支持，让浏览器选择它支持的格式
-            // Chrome 136+ 会选择 HEVC，旧版本浏览器会选择 H.264
-            
-            var h264Format = new SDPAudioVideoMediaFormat(
+            // Constrained Baseline (42e01f) is mandatory in WebRTC RFC 7742 & required by Apple VideoToolbox (iPad/iOS/macOS Safari).
+            // Constrained High (640c1f) is also offered so hardware decoders supporting High Profile can negotiate it directly.
+            var h264ConstrainedBaseline = new SDPAudioVideoMediaFormat(
                 SDPMediaTypesEnum.video,
                 96,
                 "H264",
-                90000
+                90000,
+                0,
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
             );
-            
-            // ✅ 添加 HEVC 支持（Chrome 136+ 支持）
+
+            var h264HighFormat = new SDPAudioVideoMediaFormat(
+                SDPMediaTypesEnum.video,
+                98,
+                "H264",
+                90000,
+                0,
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f"
+            );
+
             var hevcFormat = new SDPAudioVideoMediaFormat(
                 SDPMediaTypesEnum.video,
                 97,
                 "H265",
                 90000
             );
-            
-            // 同时提供 H.264 和 HEVC，让浏览器选择
-            // Chrome 136+ 会选择 HEVC，旧版本浏览器会选择 H.264
-            var videoFormats = BuildVideoFormats(h264Format, hevcFormat);
+
+            var videoFormats = BuildVideoFormats(h264ConstrainedBaseline, h264HighFormat, hevcFormat);
             
             
             _videoTrack = new MediaStreamTrack(
@@ -608,23 +656,23 @@ namespace RemotePlay.Services.Streaming.Receiver
         }
 
         private List<SDPAudioVideoMediaFormat> BuildVideoFormats(
-            SDPAudioVideoMediaFormat h264Format,
+            SDPAudioVideoMediaFormat h264ConstrainedBaseline,
+            SDPAudioVideoMediaFormat h264HighFormat,
             SDPAudioVideoMediaFormat hevcFormat)
         {
             if (_preferredVideoCodec != null && (_preferredVideoCodec.ToLower() == "h264" || _preferredVideoCodec.ToLower() == "avc"))
             {
-                _logger.LogInformation("🎯 WebRTC video track using preferred codec: H.264");
-                return new List<SDPAudioVideoMediaFormat> { h264Format };
+                _logger.LogInformation("🎯 WebRTC video track using preferred codec: H.264 (42e01f + 640c1f)");
+                return new List<SDPAudioVideoMediaFormat> { h264ConstrainedBaseline, h264HighFormat };
             }
 
             if (_preferredVideoCodec != null && (_preferredVideoCodec.ToLower() == "h265" || _preferredVideoCodec.ToLower() == "hevc"))
             {
-                _logger.LogInformation("🎯 WebRTC video track using preferred codec: H.265/HEVC");
-                return new List<SDPAudioVideoMediaFormat> { hevcFormat,h264Format };
+                _logger.LogInformation("🎯 WebRTC video track using preferred codec: H.265/HEVC with H.264 fallback");
+                return new List<SDPAudioVideoMediaFormat> { hevcFormat, h264ConstrainedBaseline, h264HighFormat };
             }
 
-            // 未指定时，保持默认顺序：HEVC 优先，H.264 备用
-            return new List<SDPAudioVideoMediaFormat> { hevcFormat, h264Format };
+            return new List<SDPAudioVideoMediaFormat> { h264ConstrainedBaseline, h264HighFormat, hevcFormat };
         }
         
         public void SetVideoCodec(string codec)

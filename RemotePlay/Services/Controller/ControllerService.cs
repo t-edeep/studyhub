@@ -38,12 +38,39 @@ namespace RemotePlay.Services.Controller
 			_controllerHubContext = controllerHubContext ?? throw new ArgumentNullException(nameof(controllerHubContext));
         }
 
+        private async Task<ControllerInstance?> GetOrAttachControllerAsync(Guid sessionId)
+        {
+            if (_controllers.TryGetValue(sessionId, out var existing))
+            {
+                return existing;
+            }
+
+            var stream = await _streamingService.GetStreamAsync(sessionId);
+            if (stream == null)
+            {
+                return null;
+            }
+
+            var created = new ControllerInstance(sessionId, this, _logger, _streamingService);
+            var winner = _controllers.GetOrAdd(sessionId, created);
+            winner.AttachStream(stream);
+            if (!winner.IsRunning)
+            {
+                winner.Start();
+            }
+            return winner;
+        }
+
         public async Task<bool> ConnectAsync(Guid sessionId, CancellationToken ct = default)
         {
-            if (_controllers.ContainsKey(sessionId))
+            if (_controllers.TryGetValue(sessionId, out var existing))
             {
-                _logger.LogWarning("Controller already connected to session {SessionId}; disconnect first", sessionId);
-                return false;
+                var activeStream = await _streamingService.GetStreamAsync(sessionId);
+                if (activeStream != null)
+                {
+                    existing.AttachStream(activeStream);
+                }
+                return true;
             }
 
             var session = await _streamingService.GetSessionAsync(sessionId);
@@ -53,15 +80,15 @@ namespace RemotePlay.Services.Controller
                 return false;
             }
 
-			var controller = new ControllerInstance(sessionId, this, _logger, _streamingService);
-			_controllers[sessionId] = controller;
+            var controller = new ControllerInstance(sessionId, this, _logger, _streamingService);
+            var instance = _controllers.GetOrAdd(sessionId, controller);
 
-			var stream = await _streamingService.GetStreamAsync(sessionId);
-			if (stream != null)
-			{
-				controller.AttachStream(stream);
-			}
-            
+            var stream = await _streamingService.GetStreamAsync(sessionId);
+            if (stream != null)
+            {
+                instance.AttachStream(stream);
+            }
+
             _logger.LogInformation("Controller connected to session {SessionId}", sessionId);
             return true;
         }
@@ -76,16 +103,17 @@ namespace RemotePlay.Services.Controller
             return Task.CompletedTask;
         }
 
-        public Task<bool> StartAsync(Guid sessionId, CancellationToken ct = default)
+        public async Task<bool> StartAsync(Guid sessionId, CancellationToken ct = default)
         {
-            if (!_controllers.TryGetValue(sessionId, out var controller))
+            var controller = await GetOrAttachControllerAsync(sessionId);
+            if (controller == null)
             {
-                _logger.LogWarning("No controller connected for session {SessionId}", sessionId);
-                return Task.FromResult(false);
+                _logger.LogDebug("StartAsync skipped: no active stream for session {SessionId}", sessionId);
+                return false;
             }
 
             controller.Start();
-            return Task.FromResult(true);
+            return true;
         }
 
         public Task StopAsync(Guid sessionId, CancellationToken ct = default)
@@ -104,16 +132,16 @@ namespace RemotePlay.Services.Controller
             int delayMs = 100,
             CancellationToken ct = default)
         {
-            if (!_controllers.TryGetValue(sessionId, out var controller))
+            var controller = await GetOrAttachControllerAsync(sessionId);
+            if (controller == null)
             {
-                _logger.LogWarning("No controller connected for session {SessionId}", sessionId);
                 return;
             }
 
             await controller.ButtonAsync(button, action, delayMs, ct);
         }
 
-        public Task StickAsync(
+        public async Task StickAsync(
             Guid sessionId,
             string stickName,
             string? axis = null,
@@ -121,30 +149,69 @@ namespace RemotePlay.Services.Controller
             (float x, float y)? point = null,
             CancellationToken ct = default)
         {
-            if (!_controllers.TryGetValue(sessionId, out var controller))
+            var controller = await GetOrAttachControllerAsync(sessionId);
+            if (controller == null)
             {
-                _logger.LogWarning("No controller connected for session {SessionId}", sessionId);
-                return Task.CompletedTask;
+                return;
             }
 
             controller.SetStick(stickName, axis, value, point);
-            return Task.CompletedTask;
         }
 
-        public Task SetTriggersAsync(
+        public async Task SetTriggersAsync(
             Guid sessionId,
             float? l2 = null,
             float? r2 = null,
             CancellationToken ct = default)
         {
-            if (!_controllers.TryGetValue(sessionId, out var controller))
+            var controller = await GetOrAttachControllerAsync(sessionId);
+            if (controller == null)
             {
-                _logger.LogWarning("No controller connected for session {SessionId}", sessionId);
-                return Task.CompletedTask;
+                return;
             }
 
-            controller.SetTriggers(l2, r2);
-            return Task.CompletedTask;
+            await controller.SetTriggersImmediateAsync(l2, r2);
+        }
+
+        public async Task SyncStateAsync(
+            Guid sessionId,
+            long sequence,
+            ulong buttonsMask,
+            bool digitalL2,
+            bool digitalR2,
+            float? leftX = null,
+            float? leftY = null,
+            float? rightX = null,
+            float? rightY = null,
+            float? analogL2 = null,
+            float? analogR2 = null,
+            CancellationToken ct = default)
+        {
+            var controller = await GetOrAttachControllerAsync(sessionId);
+            if (controller == null)
+            {
+                return;
+            }
+
+            await controller.ApplySnapshotAsync(
+                sequence,
+                buttonsMask,
+                digitalL2,
+                digitalR2,
+                leftX,
+                leftY,
+                rightX,
+                rightY,
+                analogL2,
+                analogR2);
+        }
+
+        public async Task ReleaseAllInputsAsync(Guid sessionId, CancellationToken ct = default)
+        {
+            if (_controllers.TryGetValue(sessionId, out var controller))
+            {
+                await controller.ReleaseAllAsync();
+            }
         }
 
         public Task SetMotionAsync(Guid sessionId, float gyroX, float gyroY, float gyroZ, float accelX, float accelY, float accelZ,
@@ -323,10 +390,28 @@ namespace RemotePlay.Services.Controller
             private Task? _workerTask;
             private readonly SemaphoreSlim _shouldSend = new(0);
             private long _lastUpdateTicks = 0;
+            private long _lastSnapshotSequence = -1;
+            private readonly ConcurrentDictionary<FeedbackEvent.ButtonType, long> _buttonGeneration = new();
+            private short _lastSentLeftX;
+            private short _lastSentLeftY;
+            private short _lastSentRightX;
+            private short _lastSentRightY;
 
             public ControllerState StickState => _stickState;
             public bool IsRunning => _workerTask != null && !_workerTask.IsCompleted;
-            public bool IsReady => _streamingService.IsStreamRunningAsync(_sessionId).Result;
+            public bool IsReady => _attachedStream != null || _streamingService.IsStreamRunningAsync(_sessionId).GetAwaiter().GetResult();
+
+            private void SignalSend()
+            {
+                if (_shouldSend.CurrentCount == 0)
+                {
+                    try
+                    {
+                        _shouldSend.Release();
+                    }
+                    catch (SemaphoreFullException) { }
+                }
+            }
 
 			public ControllerInstance(
 				Guid sessionId,
@@ -384,9 +469,8 @@ namespace RemotePlay.Services.Controller
 
             public void Start()
             {
-                if (_workerTask != null)
+                if (_workerTask != null && !_workerTask.IsCompleted)
                 {
-                    _logger.LogWarning("Controller is already running");
                     return;
                 }
 
@@ -439,25 +523,27 @@ namespace RemotePlay.Services.Controller
                 int delayMs,
                 CancellationToken ct)
             {
-                if (!CheckSession())
+                if (!await CheckSessionAsync())
                 {
-                    _logger.LogWarning("Cannot send button event: no stream for session {SessionId}", _sessionId);
+                    _logger.LogDebug("Cannot send button event: no stream for session {SessionId}", _sessionId);
                     return;
                 }
 
-                _logger.LogDebug("Sending button event: button={Button}, action={Action}, delay={DelayMs}ms, session={SessionId}", 
-                    button, action, delayMs, _sessionId);
+                long gen = _buttonGeneration.AddOrUpdate(button, 1, (_, prev) => prev + 1);
 
-                // 按键并入控制器状态，由 FeedbackSender 统一生成带序号的 History 事件，
-                // 保证按键和扳机共用一条序号流
                 SetButton(button, pressed: action != IControllerService.ButtonAction.RELEASE);
                 await PushStateAsync();
 
-                // 如果是TAP，延迟后发送释放
+                // Only release after TAP delay if no newer PRESS/RELEASE occurred on this button in the meantime
                 if (action == IControllerService.ButtonAction.TAP)
                 {
-                    await Task.Delay(delayMs, ct);
-                    await ButtonAsync(button, IControllerService.ButtonAction.RELEASE, 0, ct);
+                    var effectiveDelay = Math.Clamp(delayMs > 0 ? delayMs : 50, 16, 500);
+                    await Task.Delay(effectiveDelay, ct);
+                    if (_buttonGeneration.TryGetValue(button, out var currentGen) && currentGen == gen)
+                    {
+                        SetButton(button, pressed: false);
+                        await PushStateAsync();
+                    }
                 }
             }
 
@@ -478,16 +564,19 @@ namespace RemotePlay.Services.Controller
                 if (point.HasValue)
                 {
                     var newState = new StickState(point.Value.x, point.Value.y);
-                    if (lowerName == "left")
+                    lock (_inputLock)
                     {
-                        _stickState.Left = newState;
-                    }
-                    else
-                    {
-                        _stickState.Right = newState;
+                        if (lowerName == "left")
+                        {
+                            _stickState.Left = newState;
+                        }
+                        else
+                        {
+                            _stickState.Right = newState;
+                        }
                     }
 
-                    _shouldSend.Release();
+                    SignalSend();
                     return;
                 }
 
@@ -503,22 +592,24 @@ namespace RemotePlay.Services.Controller
                     throw new ArgumentException("Invalid axis. Expected 'x' or 'y'", nameof(axis));
                 }
 
-                var currentStick = lowerName == "left" ? _stickState.Left : _stickState.Right;
-                var newX = lowerAxis == "x" ? value.Value : currentStick.X;
-                var newY = lowerAxis == "y" ? value.Value : currentStick.Y;
-                var newStick = new StickState(newX, newY);
-
-                if (lowerName == "left")
+                lock (_inputLock)
                 {
-                    _stickState.Left = newStick;
-                }
-                else
-                {
-                    _stickState.Right = newStick;
+                    var currentStick = lowerName == "left" ? _stickState.Left : _stickState.Right;
+                    var newX = lowerAxis == "x" ? value.Value : currentStick.X;
+                    var newY = lowerAxis == "y" ? value.Value : currentStick.Y;
+                    var newStick = new StickState(newX, newY);
+
+                    if (lowerName == "left")
+                    {
+                        _stickState.Left = newStick;
+                    }
+                    else
+                    {
+                        _stickState.Right = newStick;
+                    }
                 }
 
-
-                _shouldSend.Release();
+                SignalSend();
             }
 
         public void SetTriggers(float? l2, float? r2)
@@ -541,8 +632,140 @@ namespace RemotePlay.Services.Controller
 
             if (changed)
             {
-                _shouldSend.Release();
+                SignalSend();
             }
+        }
+
+        public async Task SetTriggersImmediateAsync(float? l2, float? r2)
+        {
+            bool changed;
+            lock (_inputLock)
+            {
+                if (l2.HasValue)
+                {
+                    _analogL2 = NormalizeTrigger(l2.Value);
+                }
+
+                if (r2.HasValue)
+                {
+                    _analogR2 = NormalizeTrigger(r2.Value);
+                }
+
+                changed = RefreshTriggers_NoLock();
+            }
+
+            if (changed)
+            {
+                await PushStateAsync();
+            }
+        }
+
+        public async Task ApplySnapshotAsync(
+            long sequence,
+            ulong buttonsMask,
+            bool digitalL2,
+            bool digitalR2,
+            float? leftX,
+            float? leftY,
+            float? rightX,
+            float? rightY,
+            float? analogL2,
+            float? analogR2)
+        {
+            bool pushImmediate = false;
+            bool signalStick = false;
+
+            lock (_inputLock)
+            {
+                if (sequence > 0 && sequence < _lastSnapshotSequence)
+                {
+                    return;
+                }
+                if (sequence > 0)
+                {
+                    _lastSnapshotSequence = sequence;
+                }
+
+                if (_stickState.Buttons != buttonsMask)
+                {
+                    _stickState.Buttons = buttonsMask;
+                    pushImmediate = true;
+                }
+
+                _digitalL2 = digitalL2;
+                _digitalR2 = digitalR2;
+                if (analogL2.HasValue)
+                {
+                    _analogL2 = NormalizeTrigger(analogL2.Value);
+                }
+                if (analogR2.HasValue)
+                {
+                    _analogR2 = NormalizeTrigger(analogR2.Value);
+                }
+
+                if (RefreshTriggers_NoLock())
+                {
+                    pushImmediate = true;
+                }
+
+                if (leftX.HasValue && leftY.HasValue)
+                {
+                    var nextLeft = new StickState(leftX.Value, leftY.Value);
+                    var lxShort = nextLeft.GetXShort();
+                    var lyShort = nextLeft.GetYShort();
+                    if (_stickState.LeftX != lxShort || _stickState.LeftY != lyShort)
+                    {
+                        _stickState.LeftX = lxShort;
+                        _stickState.LeftY = lyShort;
+                        signalStick = true;
+                    }
+                }
+
+                if (rightX.HasValue && rightY.HasValue)
+                {
+                    var nextRight = new StickState(rightX.Value, rightY.Value);
+                    var rxShort = nextRight.GetXShort();
+                    var ryShort = nextRight.GetYShort();
+                    if (_stickState.RightX != rxShort || _stickState.RightY != ryShort)
+                    {
+                        _stickState.RightX = rxShort;
+                        _stickState.RightY = ryShort;
+                        signalStick = true;
+                    }
+                }
+            }
+
+            // Cancel any in-flight TAP timers because snapshot is authoritative
+            _buttonGeneration.Clear();
+
+            if (pushImmediate || signalStick)
+            {
+                await PushStateAsync();
+            }
+        }
+
+        public async Task ReleaseAllAsync()
+        {
+            _buttonGeneration.Clear();
+            lock (_inputLock)
+            {
+                _stickState.Buttons = 0;
+                _digitalL2 = false;
+                _digitalR2 = false;
+                _analogL2 = 0;
+                _analogR2 = 0;
+                _stickState.L2State = 0;
+                _stickState.R2State = 0;
+                _stickState.LeftX = 0;
+                _stickState.LeftY = 0;
+                _stickState.RightX = 0;
+                _stickState.RightY = 0;
+                _touchSlotIds[0] = -1;
+                _touchSlotIds[1] = -1;
+                _stickState.Touches = Models.PlayStation.ControllerTouch.CreateEmpty();
+            }
+
+            await PushStateAsync();
         }
 
         private void SetButton(FeedbackEvent.ButtonType button, bool pressed)
@@ -591,7 +814,7 @@ namespace RemotePlay.Services.Controller
                 _stickState.HasMotion = true;
             }
 
-            _shouldSend.Release();
+            SignalSend();
         }
 
         /// <summary>
@@ -663,51 +886,61 @@ namespace RemotePlay.Services.Controller
 
         private async Task PushStateAsync()
         {
-            var stream = await _streamingService.GetStreamAsync(_sessionId);
+            var stream = _attachedStream ?? await _streamingService.GetStreamAsync(_sessionId);
             if (stream == null)
             {
-                _logger.LogWarning("Cannot send controller state: stream not found, session={SessionId}", _sessionId);
                 return;
             }
 
             AttachStream(stream);
             lock (_inputLock)
             {
+                _lastSentLeftX = _stickState.LeftX;
+                _lastSentLeftY = _stickState.LeftY;
+                _lastSentRightX = _stickState.RightX;
+                _lastSentRightY = _stickState.RightY;
                 stream.UpdateControllerState(_stickState);
             }
         }
 
             public void UpdateSticks()
             {
-                if (!CheckSession())
+                var stream = _attachedStream;
+                if (stream == null)
+                {
+                    if (!CheckSession())
+                    {
+                        return;
+                    }
+                    stream = _attachedStream;
+                }
+                if (stream == null)
                 {
                     return;
                 }
 
                 var nowTicks = Stopwatch.GetTimestamp();
                 var elapsedMs = (nowTicks - _lastUpdateTicks) * 1000.0 / Stopwatch.Frequency;
-                var stateChanged = !_stickState.Equals(_lastState);
 
-                if (!stateChanged && elapsedMs < StateIntervalMaxMs)
+                lock (_inputLock)
                 {
-                    return;
-                }
+                    bool stickChanged =
+                        _stickState.LeftX != _lastSentLeftX ||
+                        _stickState.LeftY != _lastSentLeftY ||
+                        _stickState.RightX != _lastSentRightX ||
+                        _stickState.RightY != _lastSentRightY;
 
-                // 更新最后状态
-                _lastState = new ControllerState(_stickState.Left, _stickState.Right);
-                _lastUpdateTicks = nowTicks;
-
-
-                // ✅ 通过 FeedbackSenderService 更新控制器状态（包括摇杆）
-                // 这样摇杆数据会通过 FeedbackSenderService 的循环自动发送
-                var stream = _streamingService.GetStreamAsync(_sessionId).Result;
-                if (stream != null)
-                {
-                    // 使用 UpdateControllerState 方法，让 FeedbackSenderService 处理发送
-                    lock (_inputLock)
+                    if (!stickChanged && elapsedMs < StateIntervalMaxMs)
                     {
-                        stream.UpdateControllerState(_stickState);
+                        return;
                     }
+
+                    _lastSentLeftX = _stickState.LeftX;
+                    _lastSentLeftY = _stickState.LeftY;
+                    _lastSentRightX = _stickState.RightX;
+                    _lastSentRightY = _stickState.RightY;
+                    _lastUpdateTicks = nowTicks;
+                    stream.UpdateControllerState(_stickState);
                 }
             }
 
@@ -755,16 +988,35 @@ namespace RemotePlay.Services.Controller
 				_ = _owner.SendToControllerGroupAsync(_sessionId, "ControllerMotionReset", new { sessionId = _sessionId });
 			}
 
-            private bool CheckSession()
+            private async Task<bool> CheckSessionAsync()
             {
-                var stream = _streamingService.GetStreamAsync(_sessionId).Result;
+                if (_attachedStream != null)
+                {
+                    return true;
+                }
+                var stream = await _streamingService.GetStreamAsync(_sessionId);
                 if (stream == null)
                 {
-                    _logger.LogWarning("Stream not found for session {SessionId}", _sessionId);
                     return false;
                 }
 
-				AttachStream(stream);
+                AttachStream(stream);
+                return true;
+            }
+
+            private bool CheckSession()
+            {
+                if (_attachedStream != null)
+                {
+                    return true;
+                }
+                var stream = _streamingService.GetStreamAsync(_sessionId).GetAwaiter().GetResult();
+                if (stream == null)
+                {
+                    return false;
+                }
+
+                AttachStream(stream);
                 return true;
             }
         }

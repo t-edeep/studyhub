@@ -524,6 +524,7 @@ export default function Streaming() {
             <MobileVirtualController
               sessionId={webrtcSessionId}
               isVisible={isConnected}
+              forceShowTouchControls={touchControlsOverride === true}
               onBack={handleBack}
               isStatsEnabled={isStatsMonitoringEnabled}
               onStatsToggle={isConnected ? setStatsMonitoring : undefined}
@@ -533,6 +534,7 @@ export default function Streaming() {
             <MobileVirtualControllerPortrait
               sessionId={webrtcSessionId}
               isVisible={isConnected}
+              forceShowTouchControls={touchControlsOverride === true}
               onBack={() => {
                 disconnect()
                 navigate('/devices')

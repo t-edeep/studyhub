@@ -264,10 +264,12 @@ builder.Services.AddAuthorization();
 // 添加SignalR服务（用于低延迟控制器输入）
 builder.Services.AddSignalR(options =>
 {
-    // 配置SignalR选项以优化延迟
+    // 配置SignalR选项以优化延迟与隧道稳定性
     options.EnableDetailedErrors = builder.Environment.IsDevelopment();
     options.MaximumReceiveMessageSize = 1024 * 1024; // 1MB
     options.StreamBufferCapacity = 10; // 流缓冲区容量
+    options.KeepAliveInterval = TimeSpan.FromSeconds(10);
+    options.ClientTimeoutInterval = TimeSpan.FromSeconds(45);
 })
 .AddJsonProtocol(options =>
 {

@@ -11,6 +11,7 @@ import { AuthProvider } from './hooks/use-auth'
 import { ThemeProvider } from './hooks/use-theme'
 import { GamepadProvider } from './hooks/use-gamepad'
 import { captureBackendUrlFromLocation } from './utils/backend-url'
+import { ErrorBoundary } from './components/ErrorBoundary'
 
 // Capture ?backend=https://... before initial API calls
 captureBackendUrlFromLocation()
@@ -27,45 +28,47 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 
 function App() {
   return (
-    <ThemeProvider>
-      <AuthProvider>
-        <GamepadProvider>
-          <HashRouter>
-            <Routes>
-              <Route path="/login" element={<Login />} />
-              <Route path="/register" element={<Register />} />
-              <Route path="/oauth/callback" element={<OAuthCallback />} />
-              <Route
-                path="/devices"
-                element={
-                  <ProtectedRoute>
-                    <Devices />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/settings"
-                element={
-                  <ProtectedRoute>
-                    <Settings />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/streaming"
-                element={
-                  <ProtectedRoute>
-                    <Streaming />
-                  </ProtectedRoute>
-                }
-              />
-              <Route path="/" element={<Navigate to="/devices" replace />} />
-            </Routes>
-            <Toaster />
-          </HashRouter>
-        </GamepadProvider>
-      </AuthProvider>
-    </ThemeProvider>
+    <ErrorBoundary>
+      <ThemeProvider>
+        <AuthProvider>
+          <GamepadProvider>
+            <HashRouter>
+              <Routes>
+                <Route path="/login" element={<Login />} />
+                <Route path="/register" element={<Register />} />
+                <Route path="/oauth/callback" element={<OAuthCallback />} />
+                <Route
+                  path="/devices"
+                  element={
+                    <ProtectedRoute>
+                      <Devices />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/settings"
+                  element={
+                    <ProtectedRoute>
+                      <Settings />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/streaming"
+                  element={
+                    <ProtectedRoute>
+                      <Streaming />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route path="/" element={<Navigate to="/devices" replace />} />
+              </Routes>
+              <Toaster />
+            </HashRouter>
+          </GamepadProvider>
+        </AuthProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
   )
 }
 

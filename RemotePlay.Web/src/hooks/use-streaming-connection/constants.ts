@@ -1,11 +1,11 @@
 export const AXIS_DEADZONE = 0.002
-export const SEND_INTERVAL_MS = 8 // 发送间隔
-export const MAX_HEARTBEAT_INTERVAL_MS = 32 // 心跳间隔
-export const TRIGGER_DEADZONE = 0.01
+export const SEND_INTERVAL_MS = 16 // 60Hz frame-aligned stick polling (buttons/triggers dispatch at 0ms immediately)
+export const MAX_HEARTBEAT_INTERVAL_MS = 48 // 心跳间隔
+export const TRIGGER_DEADZONE = 0.008
 
 export const QUICK_HOLD_ACTIVATE = 0.35
 export const QUICK_HOLD_RELEASE_THRESHOLD = 0.04
-export const QUICK_HOLD_DURATION_MS = 120
+export const QUICK_HOLD_DURATION_MS = 0 // Eliminate 120ms post-release stick hold overhang
 export const STICK_RADIAL_DEADZONE = 0.08
 
 export const MOUSE_SENSITIVITY = 4.5

@@ -224,22 +224,15 @@ namespace RemotePlay.Services.Session
 
             try
             {
-                var decodedBytes = Convert.FromBase64String(psnId);
-                _logger.LogInformation("Decoded bytes: {Hex}", Convert.ToHexString(decodedBytes));
-                _logger.LogInformation("Decoded length: {Length} (expected 8 bytes)", decodedBytes.Length);
-
+                var decodedBytes = Convert.FromBase64String(psnId.Trim());
                 if (decodedBytes.Length != 8)
                 {
-                    _logger.LogError("❌ Invalid AccountId length! Expected 8 bytes, got {Length} bytes", decodedBytes.Length);
-                }
-                else
-                {
-                    _logger.LogInformation("✅ AccountId length is valid");
+                    throw new ArgumentException("Invalid Account ID: do not enter your PSN username. Click 'Get Account ID' to sign in with PSN and get your 8-byte Base64 Account ID.");
                 }
             }
-            catch (Exception ex)
+            catch (FormatException)
             {
-                _logger.LogError(ex, "❌ AccountId is not a valid Base64 string!");
+                throw new ArgumentException("Invalid Account ID: do not enter your PSN username. Click 'Get Account ID' to sign in with PSN and get your 8-byte Base64 Account ID.");
             }
 
             _logger.LogInformation("=== Validation complete ===");
@@ -508,7 +501,7 @@ namespace RemotePlay.Services.Session
 
             // 注意：按照Python原实现，HOST字段使用硬编码的 10.0.2.15
             // Python注释说明："Doesn't Matter" - 这个值不影响功能
-            var headers = $"POST {path} HTTP/1.1\r\n HTTP/1.1\r\n" +
+            var headers = $"POST {path} HTTP/1.1\r\n" +
                          "HOST: 10.0.2.15\r\n" +
                          $"User-Agent: {USER_AGENT}\r\n" +
                          "Connection: close\r\n" +

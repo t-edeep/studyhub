@@ -78,7 +78,7 @@ namespace RemotePlay.Services.WebRTC
                         continue;
 
                     if (videoCodec == "H264" && !ptsWithFmtp.Contains(pt))
-                        optimizedLines.Add($"a=fmtp:{pt} level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f");
+                        optimizedLines.Add($"a=fmtp:{pt} level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
 
                     foreach (var fb in new[] { $"a=rtcp-fb:{pt} nack pli", $"a=rtcp-fb:{pt} ccm fir" })
                     {
@@ -205,7 +205,9 @@ namespace RemotePlay.Services.WebRTC
                         if (segments.Length > 7 && string.Equals(segments[6], "typ", StringComparison.OrdinalIgnoreCase))
                         {
                             var candidateType = segments[7];
-                            if (string.Equals(candidateType, "host", StringComparison.OrdinalIgnoreCase))
+                            var candidateIp = segments[4];
+                            bool bothIpv4 = !candidateIp.Contains(':') && !explicitPublicIp.Contains(':');
+                            if (bothIpv4 && string.Equals(candidateType, "host", StringComparison.OrdinalIgnoreCase))
                             {
                                 segments[4] = explicitPublicIp;
                                 lines[i] = string.Join(" ", segments);
@@ -536,6 +538,54 @@ namespace RemotePlay.Services.WebRTC
             }
 
             return null;
+        }
+
+        private string NormalizeAnswerSdpForSipSorcery(string answerSdp)
+        {
+            if (string.IsNullOrWhiteSpace(answerSdp))
+            {
+                return answerSdp;
+            }
+
+            try
+            {
+                var lines = answerSdp.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+                bool modified = false;
+
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    var trimmed = lines[i].Trim();
+                    // SIPSorcery expects H265/90000 rather than HEVC/90000
+                    if (trimmed.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase) &&
+                        trimmed.Contains(" HEVC/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        lines[i] = System.Text.RegularExpressions.Regex.Replace(
+                            trimmed,
+                            @"\s+HEVC/",
+                            " H265/",
+                            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                        modified = true;
+                    }
+                    // SIPSorcery rejects H264 fmtp with packetization-mode=0
+                    else if (trimmed.StartsWith("a=fmtp:", StringComparison.OrdinalIgnoreCase) &&
+                             trimmed.Contains("packetization-mode=0", StringComparison.OrdinalIgnoreCase))
+                    {
+                        lines[i] = System.Text.RegularExpressions.Regex.Replace(
+                            trimmed,
+                            @"packetization-mode\s*=\s*0",
+                            "packetization-mode=1",
+                            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                        modified = true;
+                    }
+                }
+
+                return modified ? string.Join("\r\n", lines) : answerSdp;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to normalize Answer SDP; using raw Answer SDP");
+                return answerSdp;
+            }
         }
     }
 }

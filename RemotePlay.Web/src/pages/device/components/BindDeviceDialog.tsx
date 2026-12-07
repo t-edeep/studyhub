@@ -194,6 +194,23 @@ export function BindDeviceDialog({
         })
         return
       }
+
+      let isValidBase64Id = false
+      try {
+        const decoded = window.atob(accountId.trim())
+        isValidBase64Id = decoded.length === 8
+      } catch {
+        isValidBase64Id = false
+      }
+      if (!isValidBase64Id) {
+        toast({
+          title: 'Use "Get Account ID" instead of your PSN username',
+          description:
+            'PS5 needs your 8-byte Base64 Account ID (like AAAAAAAAAQA=), not your PSN gamertag. Click the "Get Account ID" button above.',
+          variant: 'destructive',
+        })
+        return
+      }
     }
 
     setIsBinding(true)

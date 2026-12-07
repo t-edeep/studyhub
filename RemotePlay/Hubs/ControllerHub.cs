@@ -147,9 +147,6 @@ namespace RemotePlay.Hubs
                     buttonType,
                     buttonAction,
                     delayMs ?? 100);
-
-                // 不等待响应，直接返回成功（降低延迟）
-                await Clients.Caller.SendAsync("ButtonSent", true);
             }
             catch (Exception ex)
             {
@@ -177,9 +174,6 @@ namespace RemotePlay.Hubs
                     axis,
                     value,
                     point);
-
-                // 不等待响应，直接返回成功（降低延迟）
-                await Clients.Caller.SendAsync("StickSent", true);
             }
             catch (Exception ex)
             {
@@ -325,7 +319,6 @@ namespace RemotePlay.Hubs
             try
             {
                 await _controllerService.StickAsync(sessionId, "left", null, null, (x, y));
-                await Clients.Caller.SendAsync("StickSent", true);
             }
             catch (Exception ex)
             {
@@ -342,7 +335,6 @@ namespace RemotePlay.Hubs
             try
             {
                 await _controllerService.StickAsync(sessionId, "right", null, null, (x, y));
-                await Clients.Caller.SendAsync("StickSent", true);
             }
             catch (Exception ex)
             {
@@ -377,9 +369,6 @@ namespace RemotePlay.Hubs
                     var newRightY = rightY ?? currentState?.Right.Y ?? 0f;
                     await _controllerService.StickAsync(sessionId, "right", null, null, (newRightX, newRightY));
                 }
-
-                // 不等待响应，直接返回成功（降低延迟）
-                await Clients.Caller.SendAsync("BatchStickSent", true);
             }
             catch (Exception ex)
             {
@@ -417,6 +406,46 @@ namespace RemotePlay.Hubs
                 _logger.LogError(ex, "Error setting sticks: SessionId={SessionId}", sessionId);
                 _ = Clients.Caller.SendAsync("Error", ex.Message);
             }
+        }
+
+        /// <summary>
+        /// 原子同步按键掩码、扳机与摇杆快照（客户端用 send 无确认单向调用，消除乱序和卡键）
+        /// </summary>
+        public Task SyncState(
+            Guid sessionId,
+            long sequence,
+            uint buttonsLow,
+            uint buttonsHigh,
+            bool digitalL2,
+            bool digitalR2,
+            float? leftX = null,
+            float? leftY = null,
+            float? rightX = null,
+            float? rightY = null,
+            float? analogL2 = null,
+            float? analogR2 = null)
+        {
+            ulong buttonsMask = ((ulong)buttonsHigh << 32) | buttonsLow;
+            return _controllerService.SyncStateAsync(
+                sessionId,
+                sequence,
+                buttonsMask,
+                digitalL2,
+                digitalR2,
+                leftX,
+                leftY,
+                rightX,
+                rightY,
+                analogL2,
+                analogR2);
+        }
+
+        /// <summary>
+        /// 立即释放全部输入（窗口失焦、切后台、虚拟手柄卸载时兜底）
+        /// </summary>
+        public Task ReleaseAll(Guid sessionId)
+        {
+            return _controllerService.ReleaseAllInputsAsync(sessionId);
         }
 
         public override async Task OnDisconnectedAsync(Exception? exception)
